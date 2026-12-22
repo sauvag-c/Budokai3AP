@@ -60,3 +60,15 @@ jobs:
           SKIP_REQUIREMENTS_UPDATE: "1"
         run: |
           "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest tests.test_archipelago_integration -v
+      - name: Real client harness tests
+        env:
+          ARCHIPELAGO_ROOT: ${{ github.workspace }}/../Archipelago-0.6.8
+          SKIP_REQUIREMENTS_UPDATE: "1"
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest tests.test_real_context_harness -v 2>&1 | tee "$log"
+          if grep -Eiq "skipped|SkipTest" "$log"; then
+            echo "Real client harness tests must not skip when ARCHIPELAGO_ROOT is set."
+            exit 1
+          fi

@@ -132,6 +132,18 @@ The harness prepares fixtures for T-004 scenarios:
 | DeathLink | `create_deathlink_scenario()` | Incoming death handling |
 | Shop | `create_shop_scenario()` | Shop interaction testing |
 
+## Real client tests
+
+`tests/test_real_context_harness.py` imports the production `B3Context`,
+`B3Interface`, and `pcsx2_sync_task` from the installed apworld. It needs
+`ARCHIPELAGO_ROOT` set to the pinned 0.6.8 checkout. The Archipelago CI job
+runs this module and treats a skip as a failure of that job.
+
+Those tests call the real shutdown path, the real PINE interface, and
+`CommonClient.process_server_cmd`. The mutation proof edits `B3Client.py`
+for the duration of one subprocess, checks that the shutdown-order test
+fails, then restores the file.
+
 ## Running Tests
 
 ```bash
@@ -142,4 +154,8 @@ python3 -m unittest tests.test_mock_pine_harness -v
 python3 -m unittest tests.test_pending_checks tests.test_historical_ids \
   tests.test_seed_contract tests.test_client_progress \
   tests.test_mock_pine_harness -v
+
+# Real client paths (pinned Archipelago 0.6.8)
+ARCHIPELAGO_ROOT=/path/to/Archipelago-0.6.8 \
+  python3 -m unittest tests.test_real_context_harness -v
 ```
