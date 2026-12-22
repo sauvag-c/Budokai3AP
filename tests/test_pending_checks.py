@@ -707,6 +707,64 @@ class PendingChecksReconnectTests(unittest.TestCase):
         self.assertIn("Check B", mgr.pending)
         self.assertNotIn("Check C", mgr.pending)
 
+    def test_normal_shutdown_coverage_T002(self) -> None:
+        """T-002: Demonstrate that T-001 covers normal shutdown persistence.
+
+        Normal shutdown means: client exits gracefully (Ctrl+C, window close).
+        In this scenario, all data must already be on disk - no flush needed.
+
+        T-001's design: Every add(), confirm_from_server(), and discard_invalid()
+        immediately writes to disk via atomic_save_pending_checks(). The only
+        in-memory state is sent_awaiting_confirmation, which is intentionally
+        NOT persisted (we resend all pending checks on restart).
+
+        This test verifies:
+        1. After any operation, data is immediately on disk
+        2. Simulating shutdown (del mgr) loses no data
+        3. New manager loads exact same state
+        """
+        from budokai3_pending_checks import PendingChecksManager, load_pending_checks
+
+        path = self.tmp_path / "shutdown_test.json"
+
+        # Phase 1: Add checks (simulating normal gameplay)
+        mgr = PendingChecksManager(path)
+        mgr.add("Check 1")
+        mgr.add("Check 2")
+        mgr.mark_sent("Check 1")  # In-flight but not confirmed
+
+        # Verify data is immediately on disk after add() - no flush needed
+        on_disk = load_pending_checks(path)
+        self.assertEqual(on_disk, {"Check 1", "Check 2"})
+
+        # Phase 2: Simulate normal shutdown by deleting manager
+        # (In real client: ctx.exit_event.wait() → ctx.shutdown() → process ends)
+        del mgr
+
+        # Phase 3: Simulate restart - all data should be recovered
+        mgr_after_shutdown = PendingChecksManager(path)
+        self.assertEqual(mgr_after_shutdown.pending, {"Check 1", "Check 2"})
+
+        # mark_sent state is intentionally lost (we resend everything on restart)
+        self.assertEqual(mgr_after_shutdown.sent_awaiting_confirmation, set())
+
+        # get_pending_to_send returns all pending (ready to resend)
+        needs_send = mgr_after_shutdown.get_pending_to_send()
+        self.assertEqual(needs_send, {"Check 1", "Check 2"})
+
+        # Phase 4: Confirm one check, then shutdown again
+        mgr_after_shutdown.confirm_from_server({"Check 1"})
+
+        # Verify confirmation is immediately on disk
+        on_disk_after_confirm = load_pending_checks(path)
+        self.assertEqual(on_disk_after_confirm, {"Check 2"})
+
+        del mgr_after_shutdown
+
+        # Final restart - only unconfirmed check remains
+        final_mgr = PendingChecksManager(path)
+        self.assertEqual(final_mgr.pending, {"Check 2"})
+
 
 class PendingChecksErrorVisibilityTests(unittest.TestCase):
     """Test that errors are visible and don't silently lose data."""
