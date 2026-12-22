@@ -17,8 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Archipelago ModuleUpdate.py (main, checked 2026-12-22): Linux supports
-        # 3.12.0 through 3.13.x. Official Windows/macOS builds require 3.12.10+.
+        # Archipelago 0.6.8 ModuleUpdate.py: Linux supports 3.11.0 through 3.13.x.
+        # Official Windows/macOS builds of that release require 3.11.9+.
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7.0.1
@@ -29,3 +29,34 @@ jobs:
         run: python -m compileall -q -x '(^|/)\.git(/|$)' .
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+
+  archipelago-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check Archipelago 0.6.8 build toolchain
+        run: |
+          # ubuntu-latest is Ubuntu 26.04, which does not ship python3.12-dev.
+          # actions/setup-python provides CPython 3.12 and its headers.
+          python -c "import sysconfig; from pathlib import Path; header = Path(sysconfig.get_path('include')) / 'Python.h'; assert header.is_file(), header; print(header)"
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+      - name: Check out pinned Archipelago
+        run: |
+          git clone --depth 1 --branch 0.6.8 https://github.com/ArchipelagoMW/Archipelago.git "$GITHUB_WORKSPACE/../Archipelago-0.6.8"
+          test "$(git -C "$GITHUB_WORKSPACE/../Archipelago-0.6.8" rev-parse HEAD)" = "54803be064fc7e80c4628777ed0b46a9390f255f"
+      - name: Install Archipelago requirements
+        run: |
+          python -m venv "$GITHUB_WORKSPACE/../ap-venv"
+          "$GITHUB_WORKSPACE/../ap-venv/bin/pip" install -U pip
+          "$GITHUB_WORKSPACE/../ap-venv/bin/pip" install "setuptools>=75,<81"
+          "$GITHUB_WORKSPACE/../ap-venv/bin/pip" install -r "$GITHUB_WORKSPACE/../Archipelago-0.6.8/requirements.txt"
+      - name: Archipelago integration tests
+        env:
+          ARCHIPELAGO_ROOT: ${{ github.workspace }}/../Archipelago-0.6.8
+          SKIP_REQUIREMENTS_UPDATE: "1"
+        run: |
+          "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest tests.test_archipelago_integration -v
