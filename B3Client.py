@@ -28,6 +28,7 @@ from .client_progress import (
     ZENIE_AMOUNTS, progress_from_item_names, received_index_after_list_reset,
     starting_character_name, zenie_delta, zenie_total_from_names,
 )
+from .budokai3_pending_checks import PendingChecksManager, make_pending_path
 from .data.MapLocations import INTERACT_BY_EVENT
 from .data.Constants import (
     FIGHT_LOCATIONS, ROSTER, STAGES, CAPSULE_SHOP_IDS, DL_LOSS_CONFIRM_SECS,
@@ -180,7 +181,11 @@ class B3Context(CommonContext):
         self._last_received_index: int = 0
         self._zenie_applied: int = 0
         self._zenie_state_path: Optional[str] = None
-        self._pending_checks: set = set()   # location names detected while offline
+        # Pending checks manager: handles offline persistence with atomic writes
+        # and server confirmation. Uses fallback path until seed/slot known.
+        self._pending_checks_fallback_path = Utils.user_path(
+            "b3_map_helper", "unknown_pending_checks.json")
+        self._pending_checks_mgr: Optional[PendingChecksManager] = None
         self._pending_checks_path: Optional[str] = None
         # Disconnect clears items_received. Do not rebuild unlocks from that
         # empty list, or every DU except the starter is locked again.
@@ -199,6 +204,20 @@ class B3Context(CommonContext):
         self._pending_drain_traps: int = 0   # traps queued to apply to upcoming fights
         self._drain_armed: bool = True       # re-arm so each fight consumes at most one
         self._drain_active_fight: bool = False  # current fight is dedicated to a drain
+
+    def _get_pending_mgr(self) -> PendingChecksManager:
+        """Get the pending checks manager, creating with fallback path if needed.
+
+        Before connecting to the AP server, we don't know the seed/slot, so
+        checks go to a fallback file. After connecting, _on_connected migrates
+        them to the seed/slot specific file.
+        """
+        if self._pending_checks_mgr is None:
+            import os
+            os.makedirs(os.path.dirname(self._pending_checks_fallback_path), exist_ok=True)
+            self._pending_checks_mgr = PendingChecksManager(
+                self._pending_checks_fallback_path)
+        return self._pending_checks_mgr
 
     async def server_auth(self, password_requested: bool = False):
         if password_requested and not self.password:
@@ -314,13 +333,17 @@ class B3Context(CommonContext):
             # don't hit this because they count from items_received.
             asyncio.create_task(self._maybe_send_goal())
             if "checked_locations" in args:
-                before = len(self._pending_checks)
-                self._pending_checks -= {
-                    name for name in list(self._pending_checks)
+                # Server confirmed these checks. Only NOW remove them from pending.
+                # This is the key fix: we keep checks in pending until the server
+                # explicitly confirms via RoomUpdate, not just after send_msgs.
+                mgr = self._get_pending_mgr()
+                confirmed = {
+                    name for name in mgr.pending
                     if self._location_already_checked(name)
                 }
-                if len(self._pending_checks) != before:
-                    self._save_pending_checks()
+                if confirmed:
+                    mgr.confirm_from_server(confirmed)
+                    logger.info(f"[B3] Server confirmed {len(confirmed)} pending checks")
 
     def reset_server_state(self):
         super().reset_server_state()
@@ -619,9 +642,12 @@ class B3Context(CommonContext):
         self._load_zenie_state()
         self._sync_zenie_to_game()
 
+        # Migrate pending checks from fallback to seed/slot specific path.
+        # Any checks detected before connecting go to the fallback; now we
+        # know the seed/slot, so we move them to the proper location.
         self._pending_checks_path = Utils.user_path(
             "b3_map_helper", f"{sd.get('seed', 'seed')}_{self.slot}_pending_checks.json")
-        self._load_pending_checks()
+        self._migrate_pending_checks()
 
         # Experience items already given out in earlier sessions
         self._exp_state_path = Utils.user_path(
@@ -1601,68 +1627,117 @@ class B3Context(CommonContext):
         loc_id = location_table.get(location_name)
         return loc_id is not None and loc_id in self.checked_locations
 
-    def _load_pending_checks(self):
+    def _migrate_pending_checks(self):
+        """Migrate pending checks from fallback to seed/slot specific path.
+
+        Called on connect when we now know the seed and slot. Any checks
+        that were queued while offline (using the fallback path) are moved
+        to the proper seed/slot specific path, ensuring identity isolation.
+        """
         if not self._pending_checks_path:
             return
-        try:
-            with open(self._pending_checks_path) as fh:
-                saved = json.load(fh)
-            names = saved.get("pending", [])
-            self._pending_checks.update(str(name) for name in names)
-        except Exception:
-            pass
+
+        import os
+        fallback_path = self._pending_checks_fallback_path
+        target_path = self._pending_checks_path
+
+        # Load from fallback (if any checks were queued before connect)
+        fallback_mgr = self._pending_checks_mgr
+        if fallback_mgr is None:
+            fallback_mgr = PendingChecksManager(fallback_path)
+
+        # Create the new manager for the proper seed/slot path
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        target_mgr = PendingChecksManager(target_path)
+
+        # Merge any checks from fallback into target
+        merged_count = 0
+        for check in list(fallback_mgr.pending):
+            if check not in target_mgr.pending:
+                target_mgr.add(check)
+                merged_count += 1
+
+        # Clear the fallback
+        if fallback_mgr.pending:
+            for check in list(fallback_mgr.pending):
+                fallback_mgr.discard_invalid(check)
+
+        # Switch to using the target manager
+        self._pending_checks_mgr = target_mgr
+
+        if merged_count:
+            logger.info(f"[B3] Migrated {merged_count} pending checks "
+                        f"to seed/slot path")
+
+    def _load_pending_checks(self):
+        """Legacy method - now handled by PendingChecksManager."""
+        pass
 
     def _save_pending_checks(self):
-        if not self._pending_checks_path:
-            return
-        try:
-            import os
-            os.makedirs(os.path.dirname(self._pending_checks_path), exist_ok=True)
-            with open(self._pending_checks_path, "w") as fh:
-                json.dump({"pending": sorted(self._pending_checks)}, fh)
-        except Exception as e:
-            logger.debug(f"[B3] could not save pending checks: {e}")
+        """Legacy method - now handled by PendingChecksManager."""
+        pass
 
     async def _flush_pending_checks(self):
         """Send checks that were detected while the Archipelago server was down."""
-        if not self.server or not self.slot or not self._pending_checks:
+        if not self.server or not self.slot:
             return
-        pending = list(self._pending_checks)
+        mgr = self._get_pending_mgr()
+        pending = mgr.get_pending_to_send()
+        if not pending:
+            return
+        logger.info(f"[B3] Flushing {len(pending)} pending checks...")
         for location_name in pending:
             await self._send_check(location_name)
-        self._save_pending_checks()
 
     async def _send_check(self, location_name: str):
-        """Send a location check to the AP server."""
+        """Send a location check to the AP server.
+
+        Key reliability improvement: checks are NOT removed from pending after
+        send_msgs. They stay in pending until the server confirms via RoomUpdate.
+        This ensures that a crash after send but before server ack does not
+        lose the check.
+        """
+        mgr = self._get_pending_mgr()
+
         if not self.server or not self.slot:
-            self._pending_checks.add(location_name)
-            self._save_pending_checks()
+            # Queue for later - add to manager (persists immediately)
+            mgr.add(location_name)
             logger.info(f"[B3] Check queued until reconnect: {location_name}")
             return
+
         # Look up location ID from our location table
         from .Locations import location_table
         loc_id = location_table.get(location_name)
         if loc_id is None:
             logger.warning(f"[B3] Unknown location: {location_name}")
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
+            mgr.discard_invalid(location_name)
             return
+
         if self.server_locations and loc_id not in self.server_locations:
             # A fight that is only a location with other options (map helper).
             logger.debug(f"[B3] {location_name} is not a location in this seed")
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
+            mgr.discard_invalid(location_name)
             return
-        if loc_id not in self.checked_locations:
-            await self.send_msgs([{"cmd": "LocationChecks",
-                                   "locations": [loc_id]}])
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
-            logger.info(f"[B3] Check sent: {location_name} (id={loc_id})")
-        else:
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
+
+        if loc_id in self.checked_locations:
+            # Server already has this check
             logger.info(f"[B3] Already checked: {location_name}")
+            mgr.confirm_from_server({location_name})
+            return
+
+        # Ensure check is in pending (may have been detected online, not offline)
+        if location_name not in mgr.pending:
+            mgr.add(location_name)
+
+        # Send to server
+        await self.send_msgs([{"cmd": "LocationChecks",
+                               "locations": [loc_id]}])
+
+        # Mark as sent but do NOT remove from pending.
+        # The check stays in pending until server confirms via RoomUpdate.
+        # This is the key fix: crash-safe persistence.
+        mgr.mark_sent(location_name)
+        logger.info(f"[B3] Check sent (awaiting confirmation): {location_name} (id={loc_id})")
 
     async def _handle_du_completion(self, screen: int):
         """Award one check per DU campaign when the game reaches DU Credits."""

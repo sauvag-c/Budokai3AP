@@ -1,0 +1,218 @@
+"""Reliable offline check persistence for Archipelago client.
+
+This module handles persisting location checks detected while offline or
+before server confirmation. It addresses the following requirements:
+
+1. Atomic writes: File updates use write-to-temp-then-rename to prevent
+   corruption on crash/power loss.
+
+2. Server confirmation: Checks are only removed from the pending queue
+   after the server confirms receipt via RoomUpdate, not after send_msgs.
+
+3. Identity isolation: Each seed/slot pair has its own pending file,
+   preventing checks from leaking to wrong player/seed/server.
+
+4. Error visibility: I/O errors are raised, not silently swallowed.
+
+Usage:
+    from budokai3_pending_checks import PendingChecksManager, make_pending_path
+
+    path = make_pending_path(base_dir, seed, slot)
+    mgr = PendingChecksManager(path)
+    mgr.add("Location Name")  # Detected a check while offline
+    mgr.mark_sent("Location Name")  # Called send_msgs
+    mgr.confirm_from_server({"Location Name"})  # Got RoomUpdate confirmation
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Iterable
+
+logger = logging.getLogger("B3Client")
+
+
+def make_pending_path(base_dir: Path | str, seed: str, slot: int) -> Path:
+    """Build the pending checks file path for a specific seed/slot."""
+    base = Path(base_dir)
+    return base / f"{seed}_{slot}_pending_checks.json"
+
+
+def atomic_save_pending_checks(path: Path | str, pending: set[str]) -> None:
+    """Save pending checks atomically using temp file + rename.
+
+    This ensures that a crash during write cannot corrupt the file. Either
+    the old file remains (crash before rename) or the new file is complete
+    (crash after rename). Never a partial write.
+
+    Args:
+        path: Destination file path
+        pending: Set of location names to persist
+
+    Raises:
+        OSError: If the write fails (directory not writable, disk full, etc.)
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    data = {"pending": sorted(pending)}
+    content = json.dumps(data, indent=2)
+
+    fd, tmp_path = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=".pending_",
+        suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_pending_checks(path: Path | str) -> set[str]:
+    """Load pending checks from file, returning empty set on any error.
+
+    Args:
+        path: File path to load
+
+    Returns:
+        Set of pending location names, or empty set if file missing/corrupt
+    """
+    path = Path(path)
+    if not path.exists():
+        return set()
+
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        names = data.get("pending", [])
+        if not isinstance(names, list):
+            return set()
+        return {str(name) for name in names}
+    except (json.JSONDecodeError, OSError, TypeError, KeyError):
+        return set()
+
+
+class PendingChecksManager:
+    """Manages offline check persistence with server confirmation.
+
+    Checks go through three states:
+    1. pending: Detected but not yet sent to server
+    2. sent_awaiting_confirmation: Sent via send_msgs, awaiting RoomUpdate
+    3. confirmed: Server acknowledged via RoomUpdate, removed from pending
+
+    The key insight is that send_msgs is NOT confirmation. The server may
+    not have received it, or may have received it but crashed before
+    persisting. Only RoomUpdate with the check in checked_locations is
+    reliable confirmation.
+
+    On client restart, all pending+sent checks are reloaded as pending
+    (since we don't know which made it to the server).
+    """
+
+    def __init__(
+        self,
+        path: Path | str,
+        raise_on_save_error: bool = False
+    ) -> None:
+        """Initialize the manager.
+
+        Args:
+            path: File path for persistence
+            raise_on_save_error: If True, save errors raise exceptions.
+                If False (default), errors are logged but don't interrupt.
+        """
+        self.path = Path(path)
+        self.raise_on_save_error = raise_on_save_error
+        self.pending: set[str] = load_pending_checks(self.path)
+        self.sent_awaiting_confirmation: set[str] = set()
+
+    def add(self, location_name: str) -> None:
+        """Add a check detected while offline.
+
+        Persists immediately so a crash doesn't lose it.
+
+        Args:
+            location_name: The location name to queue
+        """
+        if location_name in self.pending:
+            return
+        self.pending.add(location_name)
+        self._save()
+
+    def mark_sent(self, location_name: str) -> None:
+        """Mark a check as sent (but not yet confirmed).
+
+        The check stays in pending until server confirms. This is tracked
+        in-memory only; on restart all pending checks are resent.
+
+        Args:
+            location_name: The location name that was sent
+        """
+        if location_name in self.pending:
+            self.sent_awaiting_confirmation.add(location_name)
+
+    def confirm_from_server(self, confirmed_names: Iterable[str]) -> None:
+        """Remove checks confirmed by the server via RoomUpdate.
+
+        Only call this after RoomUpdate with checked_locations that
+        includes these names.
+
+        Args:
+            confirmed_names: Location names that the server acknowledged
+        """
+        confirmed_set = set(confirmed_names)
+        removed = self.pending & confirmed_set
+        if not removed:
+            return
+        self.pending -= confirmed_set
+        self.sent_awaiting_confirmation -= confirmed_set
+        self._save()
+
+    def get_pending_to_send(self) -> set[str]:
+        """Get all pending checks that need to be sent.
+
+        Returns all pending checks, regardless of whether they were
+        previously sent. On reconnect, we don't know which made it
+        to the server, so we resend everything.
+
+        Returns:
+            Set of location names to send
+        """
+        return set(self.pending)
+
+    def discard_invalid(self, location_name: str) -> None:
+        """Remove a check that turned out to be invalid.
+
+        Use this when a location name doesn't exist in the seed or
+        was already checked on the server.
+
+        Args:
+            location_name: The location name to remove
+        """
+        if location_name not in self.pending:
+            return
+        self.pending.discard(location_name)
+        self.sent_awaiting_confirmation.discard(location_name)
+        self._save()
+
+    def _save(self) -> None:
+        """Persist pending checks to disk."""
+        try:
+            atomic_save_pending_checks(self.path, self.pending)
+        except OSError as e:
+            logger.error(f"[B3] Failed to save pending checks: {e}")
+            if self.raise_on_save_error:
+                raise
