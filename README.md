@@ -113,13 +113,50 @@ Syntax-check every Python module:
 python3 -m compileall -x '(^|/)\.git(/|$)' .
 ```
 
-Run the tests:
+Run the offline tests:
 
 ```
 python3 -m unittest discover -s tests -v
 ```
 
-GitHub Actions runs the same checks on pushes to `master` and on pull requests
-targeting `master`, using Python 3.12 and 3.13. Archipelago's `ModuleUpdate.py`
-currently accepts 3.12.0 through 3.13.x on Linux; official Windows and macOS
-builds require 3.12.10 or newer and older than 3.14.
+GitHub Actions runs the offline checks on pushes to `master` and on pull
+requests targeting `master`, using Python 3.12 and 3.13. Archipelago 0.6.8
+`ModuleUpdate.py` accepts 3.11.0 through 3.13.x on Linux; official Windows and
+macOS builds of that release require 3.11.9 or newer and older than 3.14.
+
+### Archipelago integration tests
+
+These tests install the world as `budokai3.apworld` into a real Archipelago
+0.6.8 checkout, generate YAML templates, and generate seeds. They do not use
+PCSX2. The pinned release is Archipelago 0.6.8, commit
+`54803be064fc7e80c4628777ed0b46a9390f255f`.
+
+```
+git clone --depth 1 --branch 0.6.8 https://github.com/ArchipelagoMW/Archipelago.git /tmp/Archipelago-0.6.8
+python3.12 -m venv /tmp/ap-venv-068
+/tmp/ap-venv-068/bin/pip install -U pip
+/tmp/ap-venv-068/bin/pip install "setuptools>=75,<81"
+/tmp/ap-venv-068/bin/pip install -r /tmp/Archipelago-0.6.8/requirements.txt
+ARCHIPELAGO_ROOT=/tmp/Archipelago-0.6.8 SKIP_REQUIREMENTS_UPDATE=1 \
+  /tmp/ap-venv-068/bin/python -m unittest tests.test_archipelago_integration -v
+
+Run that command from the Budokai 3 world folder. The tests put the
+Archipelago checkout ahead of the world folder on `sys.path`, because this
+repository's `Options.py` would otherwise shadow Archipelago's `Options`
+module.
+```
+
+GitHub Actions runs the same integration tests in a separate job. The offline
+job still runs without Archipelago. Integration tests skip unless
+`ARCHIPELAGO_ROOT` is set.
+
+Two integration checks currently fail and are left failing:
+
+- `test_apworld_manifest_is_readable`: the packaged `budokai3.apworld` has no
+  `archipelago.json`. Archipelago 0.6.8 still loads the world and logs that
+  this will stop working in 0.7.0.
+- `test_dark_star_slot_data_total_matches_placed_balls`: with
+  `dark_star_balls_required: 7` and `dark_star_balls_total: 1`, generation
+  places 7 Dark Star Dragon Balls, while `slot_data["dark_star_balls_total"]`
+  stays 1. Reproduce with seed 1 and that option pair. The client reads
+  `dark_star_balls_required`, not the total.
