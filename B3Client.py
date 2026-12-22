@@ -28,6 +28,10 @@ from .client_progress import (
     ZENIE_AMOUNTS, progress_from_item_names, received_index_after_list_reset,
     starting_character_name, zenie_delta, zenie_total_from_names,
 )
+from .budokai3_pending_checks import (
+    PendingChecksManager, QuarantineManager, make_pending_path, make_identity_key,
+    has_quarantined_checks
+)
 from .data.MapLocations import INTERACT_BY_EVENT
 from .data.Constants import (
     FIGHT_LOCATIONS, ROSTER, STAGES, CAPSULE_SHOP_IDS, DL_LOSS_CONFIRM_SECS,
@@ -180,8 +184,17 @@ class B3Context(CommonContext):
         self._last_received_index: int = 0
         self._zenie_applied: int = 0
         self._zenie_state_path: Optional[str] = None
-        self._pending_checks: set = set()   # location names detected while offline
+        # Pending checks: quarantine for unknown identity, manager for known.
+        # CRITICAL: Checks detected when seed/slot is unknown go to quarantine
+        # and are NEVER automatically sent. This prevents crediting checks to
+        # the wrong player/seed/server.
+        self._quarantine_path = Utils.user_path(
+            "b3_map_helper", "quarantine_pending_checks.json")
+        self._quarantine_mgr: Optional[QuarantineManager] = None
+        self._pending_checks_mgr: Optional[PendingChecksManager] = None
         self._pending_checks_path: Optional[str] = None
+        self._pending_identity_key: Optional[str] = None  # server+seed+slot
+        self._identity_known: bool = False  # True after Connected with seed/slot
         # Disconnect clears items_received. Do not rebuild unlocks from that
         # empty list, or every DU except the starter is locked again.
         self._received_items_ready: bool = False
@@ -199,6 +212,28 @@ class B3Context(CommonContext):
         self._pending_drain_traps: int = 0   # traps queued to apply to upcoming fights
         self._drain_armed: bool = True       # re-arm so each fight consumes at most one
         self._drain_active_fight: bool = False  # current fight is dedicated to a drain
+
+    def _get_quarantine_mgr(self) -> QuarantineManager:
+        """Get the quarantine manager for checks with unknown identity."""
+        if self._quarantine_mgr is None:
+            import os
+            os.makedirs(os.path.dirname(self._quarantine_path), exist_ok=True)
+            self._quarantine_mgr = QuarantineManager(self._quarantine_path)
+        return self._quarantine_mgr
+
+    def _get_pending_mgr(self) -> Optional[PendingChecksManager]:
+        """Get the pending checks manager for the current seed/slot.
+
+        Returns None if identity is not yet known (not connected to server).
+        In that case, checks should go to quarantine instead.
+
+        CRITICAL: Never auto-create a manager with unknown identity. Checks
+        must only go to a seed/slot specific queue when we KNOW we're
+        connected to that seed/slot.
+        """
+        if not self._identity_known or self._pending_checks_mgr is None:
+            return None
+        return self._pending_checks_mgr
 
     async def server_auth(self, password_requested: bool = False):
         if password_requested and not self.password:
@@ -298,7 +333,37 @@ class B3Context(CommonContext):
         if cmd == "Connected":
             self.slot_data = args.get("slot_data", {})
             logger.info(f"[B3] Slot data: {self.slot_data}")
+
+            # Compute new identity key BEFORE marking as known
+            sd = self.slot_data or {}
+            server_addr = str(self.server_address) if self.server_address else "local"
+            new_identity = make_identity_key(server_addr, sd.get('seed', 'seed'), self.slot)
+
+            # Check if identity changed (reconnect to different server/seed/slot)
+            if (self._pending_identity_key is not None
+                    and self._pending_identity_key != new_identity):
+                logger.warning(
+                    f"[B3] Identity changed: {self._pending_identity_key} -> {new_identity}. "
+                    f"Previous session's manager will be replaced."
+                )
+                # Clear old manager - it belongs to a different session
+                self._pending_checks_mgr = None
+                self._pending_checks_path = None
+
+            self._identity_known = True
             asyncio.create_task(self._on_connected())
+
+            # Confirm checks from Connected.checked_locations (not just RoomUpdate)
+            # Only if manager exists AND identity matches
+            if (self._pending_checks_mgr is not None
+                    and self._pending_checks_mgr.identity_key == new_identity):
+                confirmed = {
+                    name for name in self._pending_checks_mgr.pending
+                    if self._location_already_checked(name)
+                }
+                if confirmed:
+                    self._pending_checks_mgr.confirm_from_server(confirmed)
+                    logger.info(f"[B3] Connected confirmed {len(confirmed)} pending checks")
         elif cmd == "ReceivedItems":
             # Index 0 means the server rebuilt the full item list. Replay it
             # so unlocks and grants come back even if the list length matches.
@@ -314,13 +379,20 @@ class B3Context(CommonContext):
             # don't hit this because they count from items_received.
             asyncio.create_task(self._maybe_send_goal())
             if "checked_locations" in args:
-                before = len(self._pending_checks)
-                self._pending_checks -= {
-                    name for name in list(self._pending_checks)
-                    if self._location_already_checked(name)
-                }
-                if len(self._pending_checks) != before:
-                    self._save_pending_checks()
+                # Server confirmed these checks. Only NOW remove them from pending.
+                # This is the key fix: we keep checks in pending until the server
+                # explicitly confirms via RoomUpdate, not just after send_msgs.
+                # PROTECTION: Verify identity matches to reject late ACKs from
+                # a different session.
+                mgr = self._get_pending_mgr()
+                if mgr is not None and mgr.identity_key == self._pending_identity_key:
+                    confirmed = {
+                        name for name in mgr.pending
+                        if self._location_already_checked(name)
+                    }
+                    if confirmed:
+                        mgr.confirm_from_server(confirmed)
+                        logger.info(f"[B3] Server confirmed {len(confirmed)} pending checks")
 
     def reset_server_state(self):
         super().reset_server_state()
@@ -338,6 +410,12 @@ class B3Context(CommonContext):
         self.restocks_received = 0
         self.da_rank_ups = 0
         self.da_ticket = False
+        # Mark identity as unknown on disconnect. The manager stays valid
+        # but we won't process ACKs until we reconnect and verify identity.
+        # This protects against late ACKs from a previous session polluting
+        # a new session on a different server.
+        self._identity_known = False
+        # Keep the manager and path - they'll be verified on next connect
 
     def on_deathlink(self, data: dict):
         """Incoming DeathLink: buffer a death to apply to the current/next DU
@@ -619,9 +697,14 @@ class B3Context(CommonContext):
         self._load_zenie_state()
         self._sync_zenie_to_game()
 
-        self._pending_checks_path = Utils.user_path(
-            "b3_map_helper", f"{sd.get('seed', 'seed')}_{self.slot}_pending_checks.json")
-        self._load_pending_checks()
+        # Initialize pending checks manager for this server+seed+slot.
+        # The path includes server address to prevent cross-server attribution.
+        server_addr = str(self.server_address) if self.server_address else "local"
+        seed = sd.get('seed', 'seed')
+        self._pending_identity_key = make_identity_key(server_addr, seed, self.slot)
+        self._pending_checks_path = str(make_pending_path(
+            Utils.user_path("b3_map_helper"), seed, self.slot, server_addr))
+        self._migrate_pending_checks()
 
         # Experience items already given out in earlier sessions
         self._exp_state_path = Utils.user_path(
@@ -1601,68 +1684,140 @@ class B3Context(CommonContext):
         loc_id = location_table.get(location_name)
         return loc_id is not None and loc_id in self.checked_locations
 
-    def _load_pending_checks(self):
+    def _init_pending_checks_manager(self):
+        """Initialize the pending checks manager for the now-known server+seed+slot.
+
+        Called on connect when we have confirmed identity. Creates the
+        server+seed+slot specific manager. DOES NOT auto-migrate from quarantine.
+
+        CRITICAL SAFETY:
+        1. Quarantined checks stay in quarantine - never auto-attributed
+        2. Each server+seed+slot has its own queue file
+        3. Identity key prevents cross-session ACK pollution
+        """
         if not self._pending_checks_path:
             return
-        try:
-            with open(self._pending_checks_path) as fh:
-                saved = json.load(fh)
-            names = saved.get("pending", [])
-            self._pending_checks.update(str(name) for name in names)
-        except Exception:
-            pass
+
+        import os
+        target_path = self._pending_checks_path
+
+        # Create the manager for this server+seed+slot
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        self._pending_checks_mgr = PendingChecksManager(
+            target_path,
+            identity_key=self._pending_identity_key or ""
+        )
+        self._identity_known = True
+
+        logger.info(
+            f"[B3] Pending checks manager initialized for identity: "
+            f"{self._pending_identity_key}"
+        )
+
+        # Warn about quarantined checks but DO NOT auto-migrate
+        quarantine = self._get_quarantine_mgr()
+        if quarantine.quarantined:
+            logger.warning(
+                f"[B3] QUARANTINE WARNING: {len(quarantine.quarantined)} checks "
+                f"detected with unknown identity are NOT being sent. "
+                f"They require manual attribution to identity "
+                f"'{self._pending_identity_key}'. "
+                f"File: {self._quarantine_path}"
+            )
+
+    def _migrate_pending_checks(self):
+        """Legacy method - now uses _init_pending_checks_manager."""
+        self._init_pending_checks_manager()
+
+    def _load_pending_checks(self):
+        """Legacy method - now handled by PendingChecksManager."""
+        pass
 
     def _save_pending_checks(self):
-        if not self._pending_checks_path:
-            return
-        try:
-            import os
-            os.makedirs(os.path.dirname(self._pending_checks_path), exist_ok=True)
-            with open(self._pending_checks_path, "w") as fh:
-                json.dump({"pending": sorted(self._pending_checks)}, fh)
-        except Exception as e:
-            logger.debug(f"[B3] could not save pending checks: {e}")
+        """Legacy method - now handled by PendingChecksManager."""
+        pass
 
     async def _flush_pending_checks(self):
-        """Send checks that were detected while the Archipelago server was down."""
-        if not self.server or not self.slot or not self._pending_checks:
+        """Send checks that were detected while the Archipelago server was down.
+
+        Only flushes checks from the seed/slot specific manager. Quarantined
+        checks are NOT flushed automatically.
+        """
+        if not self.server or not self.slot:
             return
-        pending = list(self._pending_checks)
+        mgr = self._get_pending_mgr()
+        if mgr is None:
+            return
+        pending = mgr.get_pending_to_send()
+        if not pending:
+            return
+        logger.info(f"[B3] Flushing {len(pending)} pending checks...")
         for location_name in pending:
             await self._send_check(location_name)
-        self._save_pending_checks()
 
     async def _send_check(self, location_name: str):
-        """Send a location check to the AP server."""
+        """Send a location check to the AP server.
+
+        Key reliability improvements:
+        1. Checks are NOT removed from pending after send_msgs. They stay
+           until the server confirms via RoomUpdate/Connected.
+        2. Checks detected when identity is unknown go to QUARANTINE and
+           are NEVER automatically sent. This prevents mis-attribution.
+        """
+        mgr = self._get_pending_mgr()
+
         if not self.server or not self.slot:
-            self._pending_checks.add(location_name)
-            self._save_pending_checks()
-            logger.info(f"[B3] Check queued until reconnect: {location_name}")
+            # Not connected - use quarantine if identity unknown, manager if known
+            if mgr is None:
+                # Identity unknown - quarantine the check
+                quarantine = self._get_quarantine_mgr()
+                quarantine.add(location_name)
+                # Warning logged by QuarantineManager.add()
+            else:
+                # Identity known but disconnected - queue for reconnect
+                mgr.add(location_name)
+                logger.info(f"[B3] Check queued until reconnect: {location_name}")
             return
+
+        # Connected but no manager yet (shouldn't happen, but be safe)
+        if mgr is None:
+            quarantine = self._get_quarantine_mgr()
+            quarantine.add(location_name)
+            return
+
         # Look up location ID from our location table
         from .Locations import location_table
         loc_id = location_table.get(location_name)
         if loc_id is None:
             logger.warning(f"[B3] Unknown location: {location_name}")
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
+            mgr.discard_invalid(location_name)
             return
+
         if self.server_locations and loc_id not in self.server_locations:
             # A fight that is only a location with other options (map helper).
             logger.debug(f"[B3] {location_name} is not a location in this seed")
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
+            mgr.discard_invalid(location_name)
             return
-        if loc_id not in self.checked_locations:
-            await self.send_msgs([{"cmd": "LocationChecks",
-                                   "locations": [loc_id]}])
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
-            logger.info(f"[B3] Check sent: {location_name} (id={loc_id})")
-        else:
-            self._pending_checks.discard(location_name)
-            self._save_pending_checks()
+
+        if loc_id in self.checked_locations:
+            # Server already has this check
             logger.info(f"[B3] Already checked: {location_name}")
+            mgr.confirm_from_server({location_name})
+            return
+
+        # Ensure check is in pending (may have been detected online, not offline)
+        if location_name not in mgr.pending:
+            mgr.add(location_name)
+
+        # Send to server
+        await self.send_msgs([{"cmd": "LocationChecks",
+                               "locations": [loc_id]}])
+
+        # Mark as sent but do NOT remove from pending.
+        # The check stays in pending until server confirms via RoomUpdate.
+        # This is the key fix: crash-safe persistence.
+        mgr.mark_sent(location_name)
+        logger.info(f"[B3] Check sent (awaiting confirmation): {location_name} (id={loc_id})")
 
     async def _handle_du_completion(self, screen: int):
         """Award one check per DU campaign when the game reaches DU Credits."""
