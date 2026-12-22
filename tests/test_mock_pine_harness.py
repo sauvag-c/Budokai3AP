@@ -680,11 +680,6 @@ class B3InterfaceWithMockPineTests(unittest.TestCase):
         self.pine.set_memory(ver["addr_mode"], 0x01, size=1)
         self.pine.set_memory(ver["addr_du_char"], 0x00, size=1)
     
-    def test_interface_connect(self):
-        """Test B3Interface connection with mock PINE."""
-        # This would import B3Interface, which requires relative imports to work
-        self.skipTest("B3Interface requires package-relative imports")
-    
     def test_versions_constants_accessible(self):
         """Test that VERSIONS constants are accessible."""
         self.assertIn("c97ef0a4", VERSIONS)
