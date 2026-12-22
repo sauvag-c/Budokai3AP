@@ -289,12 +289,19 @@ class QuarantineManager:
     - If the user knows the checks belong to the current session, they can
       trigger manual attribution (not implemented in this module).
     - If the checks are stale/wrong, they can be cleared.
+
+    ERROR HANDLING (T-002):
+    Like PendingChecksManager, if a save fails, the queue is kept in memory
+    via _save_pending_on_error for retry. On shutdown, retry_save() is called
+    to attempt recovery before exit.
     """
 
     def __init__(self, path: Path | str, raise_on_save_error: bool = False) -> None:
         self.path = Path(path)
         self.raise_on_save_error = raise_on_save_error
         self.quarantined: set[str] = load_pending_checks(self.path)
+        # On error, keep queue in memory for retry (not lost)
+        self._save_pending_on_error: set[str] = set()
         if self.quarantined:
             logger.warning(
                 f"[B3] QUARANTINE: {len(self.quarantined)} checks detected with "
@@ -351,13 +358,42 @@ class QuarantineManager:
         return count
 
     def _save(self) -> None:
-        """Persist quarantine to disk."""
+        """Persist quarantine to disk.
+
+        On error, the queue is kept in memory for retry on next save or
+        explicit retry_save() call. This prevents data loss if the disk
+        is temporarily unavailable.
+        """
         try:
             atomic_save_pending_checks(self.path, self.quarantined)
+            # Clear retry buffer on success
+            self._save_pending_on_error.clear()
         except OSError as e:
-            logger.error(f"[B3] Failed to save quarantine: {e}")
+            # Keep queue in memory for retry - DO NOT lose data
+            self._save_pending_on_error = set(self.quarantined)
+            logger.error(
+                f"[B3] Failed to save quarantine: {e}. "
+                f"Queue kept in memory ({len(self.quarantined)} checks) for retry."
+            )
             if self.raise_on_save_error:
                 raise
+
+    def retry_save(self) -> bool:
+        """Retry saving if previous save failed. Returns True on success.
+
+        Called by B3Context._flush_pending_on_shutdown() to ensure quarantined
+        checks are not lost on normal shutdown after a transient save failure.
+        """
+        if not self._save_pending_on_error:
+            return True  # Nothing to retry
+        try:
+            atomic_save_pending_checks(self.path, self.quarantined)
+            self._save_pending_on_error.clear()
+            logger.info(f"[B3] QUARANTINE: Retry save successful ({len(self.quarantined)} checks).")
+            return True
+        except OSError as e:
+            logger.error(f"[B3] QUARANTINE: Retry save failed: {e}")
+            return False
 
 
 def has_quarantined_checks(path: Path | str) -> bool:
