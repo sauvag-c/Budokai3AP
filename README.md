@@ -105,7 +105,8 @@ The win condition follows `goal`:
 ## Tests
 Offline checks of the seed tables run without PCSX2 or Archipelago. They cover
 id uniqueness, fight and Interactsanity table agreement, `slot_data` keys the
-client reads, and the v0.4.3 item and location ids and names.
+client reads, the v0.4.3 item and location ids and names, and the reconnect
+helpers that rebuild unlocks and Zenie from the received-item list.
 
 Syntax-check every Python module:
 
@@ -149,14 +150,3 @@ module.
 GitHub Actions runs the same integration tests in a separate job. The offline
 job still runs without Archipelago. Integration tests skip unless
 `ARCHIPELAGO_ROOT` is set.
-
-Two integration checks currently fail and are left failing:
-
-- `test_apworld_manifest_is_readable`: the packaged `budokai3.apworld` has no
-  `archipelago.json`. Archipelago 0.6.8 still loads the world and logs that
-  this will stop working in 0.7.0.
-- `test_dark_star_slot_data_total_matches_placed_balls`: with
-  `dark_star_balls_required: 7` and `dark_star_balls_total: 1`, generation
-  places 7 Dark Star Dragon Balls, while `slot_data["dark_star_balls_total"]`
-  stays 1. Reproduce with seed 1 and that option pair. The client reads
-  `dark_star_balls_required`, not the total.
