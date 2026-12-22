@@ -37,10 +37,13 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
-      - name: Install Archipelago 0.6.8 build packages
+      - name: Check Archipelago 0.6.8 build toolchain
         run: |
+          # ubuntu-latest is Ubuntu 26.04, which does not ship python3.12-dev.
+          # actions/setup-python provides CPython 3.12 and its headers.
+          python -c "import sysconfig; from pathlib import Path; header = Path(sysconfig.get_path('include')) / 'Python.h'; assert header.is_file(), header; print(header)"
           sudo apt-get update
-          sudo apt-get install -y python3.12-dev
+          sudo apt-get install -y build-essential
       - name: Check out pinned Archipelago
         run: |
           git clone --depth 1 --branch 0.6.8 https://github.com/ArchipelagoMW/Archipelago.git "$GITHUB_WORKSPACE/../Archipelago-0.6.8"
