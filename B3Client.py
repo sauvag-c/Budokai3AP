@@ -24,6 +24,10 @@ from NetUtils import NetworkItem, ClientStatus
 from .B3Interface import B3Interface, build_cave
 from .B3MapHelper import MapHelper
 from .B3ShopLabels import ShopLabels
+from .client_progress import (
+    ZENIE_AMOUNTS, progress_from_item_names, received_index_after_list_reset,
+    starting_character_name, zenie_delta, zenie_total_from_names,
+)
 from .data.MapLocations import INTERACT_BY_EVENT
 from .data.Constants import (
     FIGHT_LOCATIONS, ROSTER, STAGES, CAPSULE_SHOP_IDS, DL_LOSS_CONFIRM_SECS,
@@ -174,6 +178,13 @@ class B3Context(CommonContext):
         # Received items state
         self._received_zenie: int = 0
         self._last_received_index: int = 0
+        self._zenie_applied: int = 0
+        self._zenie_state_path: Optional[str] = None
+        self._pending_checks: set = set()   # location names detected while offline
+        self._pending_checks_path: Optional[str] = None
+        # Disconnect clears items_received. Do not rebuild unlocks from that
+        # empty list, or every DU except the starter is locked again.
+        self._received_items_ready: bool = False
 
         # DU completion/goal state
         self.completed_dus: set = set()
@@ -288,6 +299,12 @@ class B3Context(CommonContext):
             self.slot_data = args.get("slot_data", {})
             logger.info(f"[B3] Slot data: {self.slot_data}")
             asyncio.create_task(self._on_connected())
+        elif cmd == "ReceivedItems":
+            # Index 0 means the server rebuilt the full item list. Replay it
+            # so unlocks and grants come back even if the list length matches.
+            self._received_items_ready = True
+            if args.get("index", 0) == 0:
+                self._last_received_index = 0
         elif cmd == "RoomUpdate":
             # checked_locations is only updated once the server echoes our
             # LocationChecks (not at send time). The DU-completion goal counts
@@ -296,6 +313,31 @@ class B3Context(CommonContext):
             # the goal (it was counted one short at send time). Dark Star Balls
             # don't hit this because they count from items_received.
             asyncio.create_task(self._maybe_send_goal())
+            if "checked_locations" in args:
+                before = len(self._pending_checks)
+                self._pending_checks -= {
+                    name for name in list(self._pending_checks)
+                    if self._location_already_checked(name)
+                }
+                if len(self._pending_checks) != before:
+                    self._save_pending_checks()
+
+    def reset_server_state(self):
+        super().reset_server_state()
+        self._received_items_ready = False
+
+    def reset_session_state(self):
+        super().reset_session_state()
+        self._received_items_ready = False
+        self._last_received_index = 0
+        self.unlocked_characters = set()
+        self.unlocked_fighters = set()
+        self.granted_skills = set()
+        self.granted_capsules = set()
+        self.unlocked_sagas = set()
+        self.restocks_received = 0
+        self.da_rank_ups = 0
+        self.da_ticket = False
 
     def on_deathlink(self, data: dict):
         """Incoming DeathLink: buffer a death to apply to the current/next DU
@@ -520,10 +562,18 @@ class B3Context(CommonContext):
 
     async def _on_connected(self):
         """Called when AP server connection is established."""
-        # Set starting character from slot data
-        starting = self.slot_data.get("starting_character", "Goku DU") if self.slot_data else "Goku DU"
-        char_name = starting[:-3] if starting.endswith(" DU") else starting
-        self.unlocked_characters = {char_name}
+        # Rebuild unlocks from the full received-item list. A reconnect clears
+        # items_received and then resends it from index 0; resetting only the
+        # starting character without replaying that list re-locks every other DU.
+        char_name = starting_character_name(self.slot_data)
+        self._last_received_index = received_index_after_list_reset(
+            self._last_received_index, len(self.items_received))
+        if self._received_items_ready:
+            self._rebuild_progress_from_items()
+        else:
+            # ReceivedItems has not arrived yet. Keep unlocks already known
+            # from this session and make sure the starter is present.
+            self.unlocked_characters.add(char_name)
         logger.info(f"[B3] Starting character: {char_name}")
 
         # Note: DU completion and Dark Star Ball goal progress are derived on
@@ -561,6 +611,17 @@ class B3Context(CommonContext):
         self.map_helper.load_state(Utils.user_path(
             "b3_map_helper", f"{sd.get('seed', 'seed')}_{self.slot}.json"))
         self._resend_interact_checks()
+
+        # Zenie already written into this seed/slot. Unlike skills, a Zenie
+        # grant adds to the live counter, so a client restart must not replay it.
+        self._zenie_state_path = Utils.user_path(
+            "b3_map_helper", f"{sd.get('seed', 'seed')}_{self.slot}_zenie.json")
+        self._load_zenie_state()
+        self._sync_zenie_to_game()
+
+        self._pending_checks_path = Utils.user_path(
+            "b3_map_helper", f"{sd.get('seed', 'seed')}_{self.slot}_pending_checks.json")
+        self._load_pending_checks()
 
         # Experience items already given out in earlier sessions
         self._exp_state_path = Utils.user_path(
@@ -606,19 +667,101 @@ class B3Context(CommonContext):
         else:
             logger.info("[B3] AP server connected. Cave will install when game connects.")
 
+        await self._flush_pending_checks()
+
     # ── Item handling ─────────────────────────────────────────────────────────
+
+    def _received_item_names(self) -> list:
+        names = []
+        for item in self.items_received:
+            try:
+                names.append(self.item_names.lookup_in_game(item.item))
+            except Exception:
+                continue
+        return names
+
+    def _rebuild_progress_from_items(self):
+        """Restore unlocks and counters from the full items_received list."""
+        progress = progress_from_item_names(
+            starting_character_name(self.slot_data), self._received_item_names())
+        # Update in place: the interface keeps a reference to unlocked_fighters.
+        self.unlocked_characters.clear()
+        self.unlocked_characters.update(progress["unlocked_characters"])
+        self.unlocked_fighters.clear()
+        self.unlocked_fighters.update(progress["unlocked_fighters"])
+        self.granted_skills.clear()
+        self.granted_skills.update(progress["granted_skills"])
+        self.granted_capsules.clear()
+        self.granted_capsules.update(progress["granted_capsules"])
+        self.unlocked_sagas.clear()
+        self.unlocked_sagas.update(progress["unlocked_sagas"])
+        self.restocks_received = int(progress["restocks_received"])
+        self.da_rank_ups = int(progress["da_rank_ups"])
+        self.da_ticket = bool(progress["da_ticket"])
+        self._received_zenie = int(progress["zenie_due"])
+        if self.iface.fighter_unlocks is not None:
+            self.iface.fighter_unlocks = self.unlocked_fighters
+
+    def _load_zenie_state(self):
+        self._zenie_applied = 0
+        if not self._zenie_state_path:
+            return
+        try:
+            with open(self._zenie_state_path) as fh:
+                saved = json.load(fh)
+            self._zenie_applied = max(0, int(saved.get("applied", 0)))
+        except Exception:
+            self._zenie_applied = 0
+
+    def _save_zenie_state(self):
+        if not self._zenie_state_path:
+            return
+        try:
+            import os
+            os.makedirs(os.path.dirname(self._zenie_state_path), exist_ok=True)
+            with open(self._zenie_state_path, "w") as fh:
+                json.dump({"applied": self._zenie_applied}, fh)
+        except Exception as e:
+            logger.debug(f"[B3] could not save Zenie state: {e}")
+
+    def _sync_zenie_to_game(self):
+        """Grant only the Zenie that has not already been written for this seed."""
+        # Wait until this seed/slot's applied total has been loaded. A watcher
+        # tick can otherwise grant the full amount before the save file is read.
+        if not self.connected_to_game or not self._zenie_state_path:
+            return
+        if not self._received_items_ready:
+            return
+        due = zenie_total_from_names(self._received_item_names())
+        delta = zenie_delta(due, self._zenie_applied)
+        if delta <= 0:
+            self._received_zenie = due
+            return
+        self.iface.write_zenie(delta)
+        self._zenie_applied = due
+        self._received_zenie = due
+        self._save_zenie_state()
+        logger.info(f"[B3] Granted {delta} Zenie ({due} total from items).")
 
     def _process_received_items(self):
         """Apply newly received items to the game."""
-        if not self.connected_to_game:
+        if not self.connected_to_game or not self.server or not self._received_items_ready:
             return
 
+        self._last_received_index = received_index_after_list_reset(
+            self._last_received_index, len(self.items_received))
         items = self.items_received[self._last_received_index:]
         for item in items:
             name = self.item_names.lookup_in_game(item.item)
             logger.info(f"[B3] Received item: {name}")
             self._apply_item(name)
         self._last_received_index = len(self.items_received)
+        # Counters and unlock sets always follow the server list, including
+        # after a reconnect that rebuilt items_received from index 0.
+        self._rebuild_progress_from_items()
+        self._sync_zenie_to_game()
+        if self.connected_to_game:
+            self.iface.apply_character_locks(self.unlocked_characters)
 
     def _apply_item(self, name: str):
         """Write the effect of a received item to game memory."""
@@ -644,7 +787,9 @@ class B3Context(CommonContext):
             logger.info(f"[B3] DU unlocked: {char}")
 
         elif name == "Shop Restock":
-            self.restocks_received = min(self.restocks_received + 1, 4)
+            # Count from the full item list so a reconnect replay cannot
+            # unlock extra shop rows.
+            self._rebuild_progress_from_items()
             logger.info(f"[B3] Shop Restock received! Now {self.restocks_received} restocks "
                         f"({(self.restocks_received + 1) * 10} capsules unlocked)")
             if self.iface.is_shop_open():
@@ -675,13 +820,15 @@ class B3Context(CommonContext):
             logger.info("[B3] Dragon Arena Ticket received — Dragon Arena is on the main menu.")
 
         elif name == "Dragon Arena Rank Up":
-            self.da_rank_ups += 1
+            self._rebuild_progress_from_items()
             logger.info(f"[B3] Dragon Arena Rank Up! Now {self.da_rank_ups} "
                         f"({(self.da_rank_ups + 1) * 10} fights available)")
 
         elif name.startswith("Zenie"):
-            amounts = {"Zenie x500": 500, "Zenie x1000": 1000, "Zenie x2000": 2000}
-            self.iface.write_zenie(amounts.get(name, 0))
+            # The grant itself is applied by _sync_zenie_to_game from the full
+            # received list, so a reconnect or client restart cannot add twice.
+            logger.info(f"[B3] {name} received "
+                        f"({ZENIE_AMOUNTS.get(name, 0)} pending sync)")
 
         elif name.startswith("Experience"):
             # Given out by _service_experience (to the character being played).
@@ -1449,26 +1596,72 @@ class B3Context(CommonContext):
                                    "create_as_hint": 2}])
             logger.info(f"[B3] Sent/refreshed {len(loc_ids)} shop hints.")
 
+    def _location_already_checked(self, location_name: str) -> bool:
+        from .Locations import location_table
+        loc_id = location_table.get(location_name)
+        return loc_id is not None and loc_id in self.checked_locations
+
+    def _load_pending_checks(self):
+        if not self._pending_checks_path:
+            return
+        try:
+            with open(self._pending_checks_path) as fh:
+                saved = json.load(fh)
+            names = saved.get("pending", [])
+            self._pending_checks.update(str(name) for name in names)
+        except Exception:
+            pass
+
+    def _save_pending_checks(self):
+        if not self._pending_checks_path:
+            return
+        try:
+            import os
+            os.makedirs(os.path.dirname(self._pending_checks_path), exist_ok=True)
+            with open(self._pending_checks_path, "w") as fh:
+                json.dump({"pending": sorted(self._pending_checks)}, fh)
+        except Exception as e:
+            logger.debug(f"[B3] could not save pending checks: {e}")
+
+    async def _flush_pending_checks(self):
+        """Send checks that were detected while the Archipelago server was down."""
+        if not self.server or not self.slot or not self._pending_checks:
+            return
+        pending = list(self._pending_checks)
+        for location_name in pending:
+            await self._send_check(location_name)
+        self._save_pending_checks()
+
     async def _send_check(self, location_name: str):
         """Send a location check to the AP server."""
         if not self.server or not self.slot:
-            logger.info(f"[B3] Fight complete: {location_name} (not connected to server)")
+            self._pending_checks.add(location_name)
+            self._save_pending_checks()
+            logger.info(f"[B3] Check queued until reconnect: {location_name}")
             return
         # Look up location ID from our location table
         from .Locations import location_table
         loc_id = location_table.get(location_name)
         if loc_id is None:
             logger.warning(f"[B3] Unknown location: {location_name}")
+            self._pending_checks.discard(location_name)
+            self._save_pending_checks()
             return
         if self.server_locations and loc_id not in self.server_locations:
             # A fight that is only a location with other options (map helper).
             logger.debug(f"[B3] {location_name} is not a location in this seed")
+            self._pending_checks.discard(location_name)
+            self._save_pending_checks()
             return
         if loc_id not in self.checked_locations:
             await self.send_msgs([{"cmd": "LocationChecks",
                                    "locations": [loc_id]}])
+            self._pending_checks.discard(location_name)
+            self._save_pending_checks()
             logger.info(f"[B3] Check sent: {location_name} (id={loc_id})")
         else:
+            self._pending_checks.discard(location_name)
+            self._save_pending_checks()
             logger.info(f"[B3] Already checked: {location_name}")
 
     async def _handle_du_completion(self, screen: int):
@@ -1580,6 +1773,7 @@ async def pcsx2_sync_task(ctx: B3Context):
 
             # Process received items from server
             ctx._process_received_items()
+            await ctx._flush_pending_checks()
 
             # Update the GUI goal-progress label (best-effort).
             ctx.draw_goal_counter()

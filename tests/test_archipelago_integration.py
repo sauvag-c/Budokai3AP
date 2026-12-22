@@ -106,6 +106,8 @@ class ArchipelagoIntegrationTests(unittest.TestCase):
             names = archive.namelist()
         self.assertTrue(any(name.startswith(f"{WORLD_FOLDER_NAME}/") for name in names))
         self.assertIn(f"{WORLD_FOLDER_NAME}/__init__.py", names)
+        self.assertIn(f"{WORLD_FOLDER_NAME}/client_progress.py", names)
+        self.assertIn(f"{WORLD_FOLDER_NAME}/B3Client.py", names)
         self.assertNotIn(WORLD_FOLDER_NAME, self.failed_world_loads)
         self.assertIn(GAME_NAME, self.AutoWorldRegister.world_types)
         world_type = self.AutoWorldRegister.world_types[GAME_NAME]
