@@ -55,4 +55,5 @@ jobs:
         env:
           ARCHIPELAGO_ROOT: ${{ github.workspace }}/../Archipelago-0.6.8
           SKIP_REQUIREMENTS_UPDATE: "1"
-        run: "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest tests.test_archipelago_integration -v
+        run: |
+          "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest tests.test_archipelago_integration -v
