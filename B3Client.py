@@ -250,11 +250,9 @@ class B3Context(CommonContext):
         nothing needs flushing.
 
         RACE CONDITION ANALYSIS:
-        The shutdown sequence is: exit_event.wait() → shutdown() → await pcsx2_sync_task.
-        The pcsx2_sync_task checks exit_event.is_set() at its loop top, so it stops
-        producing after exit_event is set. A tiny window exists where the task is
-        mid-loop during shutdown(), but T-001's immediate atomic writes mean any check
-        added in this window is ALREADY on disk (unless save failed, which is rare).
+        shutdown() sets exit_event, waits until pcsx2_sync_task has actually
+        finished, then flushes. A stop signal alone is not enough: a producer
+        blocked mid-loop can still detect a late check after an early flush.
 
         LIMITATIONS (crash scenario):
         - On crash (SIGKILL, power loss), this method does not run.
@@ -311,13 +309,26 @@ class B3Context(CommonContext):
                     f"in quarantine (unknown identity). File: {self._quarantine_mgr.path}"
                 )
 
-    async def shutdown(self) -> None:
-        """Shutdown the client, flushing pending checks first (T-002).
+    async def _await_producer_stop(self) -> None:
+        """Wait until the PINE producer has actually finished, not just been signaled."""
+        producer = getattr(self, "pcsx2_sync_task", None)
+        if producer is None or producer.done():
+            return
+        if producer is asyncio.current_task():
+            return
+        try:
+            await producer
+        except Exception:
+            logger.exception("[B3] PCSX2 producer failed while shutting down")
 
-        Overrides CommonContext.shutdown() to ensure any pending saves
-        are flushed before the client exits. This handles the case where
-        a transient save failure occurred and the queue is in memory.
+    async def shutdown(self) -> None:
+        """Stop the producer, then flush pending checks, then shut down (T-002/T-004).
+
+        Overrides CommonContext.shutdown() so a late check detected while the
+        producer is still running is included in the final save retry.
         """
+        self.exit_event.set()
+        await self._await_producer_stop()
         self._flush_pending_on_shutdown()
         await super().shutdown()
 

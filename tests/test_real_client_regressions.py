@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -45,6 +46,14 @@ NAPPA = "Goku DU - Saiyan Saga - Ch.2 - Nappa"
 VEGETA_FIGHT = "Goku DU - Saiyan Saga - Ch.3 - Vegeta"
 LATE_CHECK = RADITZ
 SHOP_SIG_ADDR = 0x0088D000
+CLIENT_SOURCE = WORLD_ROOT / "B3Client.py"
+SHUTDOWN_WAIT_AND_FLUSH = (
+    "        await self._await_producer_stop()\n"
+    "        self._flush_pending_on_shutdown()\n"
+)
+SHUTDOWN_FLUSH_ONLY = "        self._flush_pending_on_shutdown()\n"
+
+
 def _require_archipelago() -> None:
     if archipelago_available():
         return
@@ -599,6 +608,53 @@ class ShopDeathLinkCrcRegressionTests(RealClientRegressionCase):
         unknown.connect()
         attach_mock_pine(self.ctx, unknown)
         self.assertFalse(self.ctx.iface.connect())
+
+
+class ShutdownMutationProofTests(unittest.TestCase):
+    """Temporarily drop the producer wait, prove the regression test fails, restore."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _require_archipelago()
+
+    def _run_blocked_producer_test(self) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["ARCHIPELAGO_ROOT"] = os.environ["ARCHIPELAGO_ROOT"]
+        env["SKIP_REQUIREMENTS_UPDATE"] = "1"
+        return subprocess.run(
+            [
+                sys.executable, "-m", "unittest",
+                "tests.test_real_client_regressions.ShutdownProducerRegressionTests."
+                "test_blocked_producer_finishes_before_final_flush",
+            ],
+            cwd=str(WORLD_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_flushing_before_producer_stop_fails_blocked_producer_test(self):
+        original = CLIENT_SOURCE.read_text(encoding="utf-8")
+        self.assertIn(SHUTDOWN_WAIT_AND_FLUSH, original)
+        baseline = self._run_blocked_producer_test()
+        self.assertEqual(
+            baseline.returncode, 0,
+            f"baseline blocked-producer test failed\n{baseline.stdout}\n{baseline.stderr}",
+        )
+        try:
+            CLIENT_SOURCE.write_text(
+                original.replace(SHUTDOWN_WAIT_AND_FLUSH, SHUTDOWN_FLUSH_ONLY, 1),
+                encoding="utf-8",
+            )
+            result = self._run_blocked_producer_test()
+            self.assertNotEqual(
+                result.returncode, 0,
+                "flushing before the producer stops should fail the T-004 shutdown test\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+        finally:
+            CLIENT_SOURCE.write_text(original, encoding="utf-8")
+        self.assertEqual(CLIENT_SOURCE.read_text(encoding="utf-8"), original)
 
 
 if __name__ == "__main__":

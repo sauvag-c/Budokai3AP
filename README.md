@@ -150,3 +150,13 @@ module.
 GitHub Actions runs the same integration tests in a separate job. The offline
 job still runs without Archipelago. Integration tests skip unless
 `ARCHIPELAGO_ROOT` is set.
+
+The same Archipelago job also runs the real-client harness and the T-004
+regression module. Those tests import the production client, mock only PINE
+and the Archipelago socket, and must not skip when `ARCHIPELAGO_ROOT` is set.
+
+```
+ARCHIPELAGO_ROOT=/tmp/Archipelago-0.6.8 SKIP_REQUIREMENTS_UPDATE=1 \
+  /tmp/ap-venv-068/bin/python -m unittest \
+  tests.test_real_context_harness tests.test_real_client_regressions -v
+```

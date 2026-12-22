@@ -67,7 +67,9 @@ jobs:
         run: |
           set -o pipefail
           log="$(mktemp)"
-          "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest tests.test_real_context_harness -v 2>&1 | tee "$log"
+          "$GITHUB_WORKSPACE/../ap-venv/bin/python" -m unittest \
+            tests.test_real_context_harness \
+            tests.test_real_client_regressions -v 2>&1 | tee "$log"
           if grep -Eiq "skipped|SkipTest" "$log"; then
             echo "Real client harness tests must not skip when ARCHIPELAGO_ROOT is set."
             exit 1
