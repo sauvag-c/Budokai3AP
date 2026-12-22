@@ -841,6 +841,196 @@ class PendingChecksErrorVisibilityTests(unittest.TestCase):
         self.assertIn("Check 2", mgr2.pending)
 
 
+class PendingChecksShutdownFlushTests(unittest.TestCase):
+    """T-002: Tests for shutdown flush after transient save failures.
+
+    These tests verify that:
+    1. Transient save failure + normal shutdown → checks recovered on restart
+    2. Flush is idempotent (safe to call multiple times)
+    3. Persistent errors are logged, not masked
+    4. Seed/slot isolation is preserved through the flush
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_transient_failure_then_shutdown_then_restart_T002(self) -> None:
+        """T-002 core scenario: transient save failure, shutdown flush, restart.
+
+        Scenario:
+        1. Add checks normally (saved to disk)
+        2. Transient disk error causes next add() to fail
+        3. Queue is dirty (in memory but not on disk)
+        4. Normal shutdown calls retry_save()
+        5. Transient error is gone, save succeeds
+        6. Restart loads exact checks from disk
+        """
+        from budokai3_pending_checks import PendingChecksManager, load_pending_checks
+
+        path = self.tmp_path / "transient" / "test.json"
+        os.makedirs(path.parent, exist_ok=True)
+
+        # Phase 1: Normal operation - add checks
+        mgr = PendingChecksManager(path)
+        mgr.add("Check 1")
+        mgr.add("Check 2")
+
+        # Verify on disk
+        on_disk = load_pending_checks(path)
+        self.assertEqual(on_disk, {"Check 1", "Check 2"})
+
+        # Phase 2: Transient error - add fails to save
+        os.chmod(path.parent, 0o444)
+        try:
+            mgr.add("Check 3")  # Fails to save, kept in memory
+        except OSError:
+            pass  # May or may not raise depending on raise_on_save_error
+        finally:
+            os.chmod(path.parent, 0o755)
+
+        # Queue is dirty: Check 3 is in memory but not on disk
+        self.assertIn("Check 3", mgr.pending)
+        self.assertTrue(mgr._save_pending_on_error)  # Dirty flag set
+        on_disk_dirty = load_pending_checks(path)
+        self.assertEqual(on_disk_dirty, {"Check 1", "Check 2"})  # Check 3 NOT on disk
+
+        # Phase 3: Shutdown flush - retry_save() called
+        # Simulates B3Context._flush_pending_on_shutdown()
+        result = mgr.retry_save()
+        self.assertTrue(result)
+        self.assertFalse(mgr._save_pending_on_error)  # Dirty flag cleared
+
+        # Phase 4: Verify disk has all checks now
+        on_disk_flushed = load_pending_checks(path)
+        self.assertEqual(on_disk_flushed, {"Check 1", "Check 2", "Check 3"})
+
+        # Phase 5: Simulate restart - all checks recovered
+        del mgr
+        mgr_restart = PendingChecksManager(path)
+        self.assertEqual(mgr_restart.pending, {"Check 1", "Check 2", "Check 3"})
+
+    def test_flush_is_idempotent(self) -> None:
+        """Calling retry_save() multiple times is safe (idempotent flush)."""
+        from budokai3_pending_checks import PendingChecksManager
+
+        path = self.tmp_path / "idempotent.json"
+        mgr = PendingChecksManager(path)
+        mgr.add("Check 1")
+
+        # First retry (nothing to retry, should return True)
+        self.assertTrue(mgr.retry_save())
+
+        # Multiple calls should all succeed
+        self.assertTrue(mgr.retry_save())
+        self.assertTrue(mgr.retry_save())
+
+        # Queue unchanged
+        self.assertEqual(mgr.pending, {"Check 1"})
+
+    def test_persistent_error_is_logged_not_masked(self) -> None:
+        """Persistent errors during flush are logged, not silently masked."""
+        from budokai3_pending_checks import PendingChecksManager
+
+        path = self.tmp_path / "persistent" / "test.json"
+        os.makedirs(path.parent, exist_ok=True)
+        mgr = PendingChecksManager(path)
+        mgr.add("Check 1")
+
+        # Make save fail
+        os.chmod(path.parent, 0o444)
+        try:
+            mgr.add("Check 2")  # Fails
+        except OSError:
+            pass
+        # Keep it read-only - persistent error
+
+        # retry_save should fail and return False
+        result = mgr.retry_save()
+        self.assertFalse(result)
+
+        # Queue still in memory (not lost)
+        self.assertIn("Check 1", mgr.pending)
+        self.assertIn("Check 2", mgr.pending)
+
+        # _save_pending_on_error still set (can try again later)
+        self.assertTrue(mgr._save_pending_on_error)
+
+        os.chmod(path.parent, 0o755)
+
+    def test_seed_slot_isolation_preserved_through_flush(self) -> None:
+        """Shutdown flush preserves seed/slot isolation."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path
+
+        # Two different seed/slot queues
+        path_a = make_pending_path(self.tmp_path, "SEED_A", 1, "server1")
+        path_b = make_pending_path(self.tmp_path, "SEED_B", 2, "server1")
+
+        mgr_a = PendingChecksManager(path_a, identity_key="server1_SEED_A_1")
+        mgr_b = PendingChecksManager(path_b, identity_key="server1_SEED_B_2")
+
+        mgr_a.add("Check A1")
+        mgr_b.add("Check B1")
+
+        # Simulate transient failure on mgr_a
+        os.chmod(path_a.parent, 0o444)
+        try:
+            mgr_a.add("Check A2")
+        except OSError:
+            pass
+        finally:
+            os.chmod(path_a.parent, 0o755)
+
+        # Flush both
+        mgr_a.retry_save()
+        mgr_b.retry_save()
+
+        # Restart both
+        del mgr_a, mgr_b
+        mgr_a_restart = PendingChecksManager(path_a, identity_key="server1_SEED_A_1")
+        mgr_b_restart = PendingChecksManager(path_b, identity_key="server1_SEED_B_2")
+
+        # Isolation preserved
+        self.assertEqual(mgr_a_restart.pending, {"Check A1", "Check A2"})
+        self.assertEqual(mgr_b_restart.pending, {"Check B1"})
+        self.assertNotIn("Check B1", mgr_a_restart.pending)
+        self.assertNotIn("Check A1", mgr_b_restart.pending)
+
+    def test_unconfirmed_checks_preserved_through_flush(self) -> None:
+        """Unconfirmed checks (sent but not ACKed) are preserved through flush."""
+        from budokai3_pending_checks import PendingChecksManager, load_pending_checks
+
+        path = self.tmp_path / "unconfirmed.json"
+        mgr = PendingChecksManager(path)
+        mgr.add("Check 1")
+        mgr.add("Check 2")
+        mgr.mark_sent("Check 1")  # Sent but not confirmed
+
+        # Simulate transient failure
+        os.chmod(path.parent, 0o444)
+        try:
+            mgr.add("Check 3")
+        except OSError:
+            pass
+        finally:
+            os.chmod(path.parent, 0o755)
+
+        # Flush
+        mgr.retry_save()
+
+        # Restart
+        del mgr
+        mgr_restart = PendingChecksManager(path)
+
+        # All checks preserved, sent state intentionally lost (we resend)
+        self.assertEqual(mgr_restart.pending, {"Check 1", "Check 2", "Check 3"})
+        self.assertEqual(mgr_restart.sent_awaiting_confirmation, set())  # Reset on restart
+        self.assertEqual(mgr_restart.get_pending_to_send(), {"Check 1", "Check 2", "Check 3"})
+
+
 # Ensure the module is importable
 def _setup_imports() -> bool:
     module_path = WORLD_ROOT / "budokai3_pending_checks.py"

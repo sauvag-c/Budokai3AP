@@ -235,6 +235,69 @@ class B3Context(CommonContext):
             return None
         return self._pending_checks_mgr
 
+    def _flush_pending_on_shutdown(self) -> None:
+        """Flush any pending save retries on normal shutdown (T-002).
+
+        If a previous _save() failed (e.g., transient disk error), the queue
+        is kept in memory via _save_pending_on_error. This method attempts
+        one final retry before the client exits, ensuring no checks are lost
+        on normal shutdown even after transient save failures.
+
+        IDEMPOTENT: Safe to call multiple times; returns immediately if
+        nothing needs flushing.
+
+        LIMITATIONS (crash scenario):
+        - On crash (SIGKILL, power loss), this method does not run.
+        - Checks in _save_pending_on_error would be lost on crash.
+        - T-001's immediate atomic writes minimize this window: only checks
+          added after a failed save AND before the next successful save
+          or this shutdown flush are at risk.
+        - A crash after transient failure but before recovery is rare.
+
+        ERROR HANDLING:
+        - Transient errors: retry succeeds, checks are saved.
+        - Persistent errors (disk full, permissions): logged prominently,
+          checks remain in memory (lost on exit, but error is visible).
+        - Does NOT mask errors: persistent failures are logged at ERROR level.
+        """
+        # Flush pending checks manager (seed/slot specific queue)
+        if self._pending_checks_mgr is not None:
+            if self._pending_checks_mgr._save_pending_on_error:
+                logger.info(
+                    f"[B3] Shutdown flush: retrying save for "
+                    f"{len(self._pending_checks_mgr._save_pending_on_error)} checks..."
+                )
+                if self._pending_checks_mgr.retry_save():
+                    logger.info("[B3] Shutdown flush: pending checks saved successfully.")
+                else:
+                    # Persistent error - already logged by retry_save()
+                    logger.error(
+                        f"[B3] SHUTDOWN FLUSH FAILED: {len(self._pending_checks_mgr.pending)} "
+                        f"checks could not be saved. They will be lost on exit. "
+                        f"Check disk space and permissions for: {self._pending_checks_mgr.path}"
+                    )
+
+        # Flush quarantine manager (checks with unknown identity)
+        # QuarantineManager does not have retry_save, but uses same atomic write.
+        # If quarantine save fails, we can't do much - the checks are unattributed
+        # anyway and would require manual resolution. Just log if any exist.
+        if self._quarantine_mgr is not None and self._quarantine_mgr.quarantined:
+            logger.info(
+                f"[B3] Shutdown: {len(self._quarantine_mgr.quarantined)} checks remain "
+                f"in quarantine (unknown identity). They are persisted at: "
+                f"{self._quarantine_mgr.path}"
+            )
+
+    async def shutdown(self) -> None:
+        """Shutdown the client, flushing pending checks first (T-002).
+
+        Overrides CommonContext.shutdown() to ensure any pending saves
+        are flushed before the client exits. This handles the case where
+        a transient save failure occurred and the queue is in memory.
+        """
+        self._flush_pending_on_shutdown()
+        await super().shutdown()
+
     async def server_auth(self, password_requested: bool = False):
         if password_requested and not self.password:
             await super().server_auth(password_requested)
