@@ -431,42 +431,46 @@ class MockAPTransportBasicTests(unittest.TestCase):
             loop.close()
 
 
-class B3ContextShutdownTests(unittest.TestCase):
-    """Tests for B3Context shutdown sequence (parent call order)."""
+class MockPatternValidationTests(unittest.TestCase):
+    """Validate that test patterns can detect call order.
     
-    def test_shutdown_calls_flush_before_super(self):
-        """Verify shutdown flushes pending checks before calling parent."""
+    These tests verify the TESTING PATTERN works (tracking call order).
+    For tests of REAL B3Context.shutdown(), see test_real_context_harness.py
+    which tests actual production code with ARCHIPELAGO_ROOT.
+    """
+    
+    def test_call_order_tracking_pattern(self):
+        """Verify the call order tracking pattern works correctly."""
         call_order = []
         
         async def test_sequence():
-            # Create a minimal mock of the shutdown pattern
-            class MockB3Context:
-                def __init__(self):
-                    self._pending_checks_mgr = None
-                    self._quarantine_mgr = None
+            # This validates the test PATTERN, not production code
+            class TestTarget:
+                def step_one(self):
+                    call_order.append("step_one")
                 
-                def _flush_pending_on_shutdown(self):
-                    call_order.append("flush")
+                def step_two(self):
+                    call_order.append("step_two")
                 
-                async def shutdown(self):
-                    self._flush_pending_on_shutdown()
-                    call_order.append("super_shutdown")
+                async def run(self):
+                    self.step_one()
+                    self.step_two()
             
-            ctx = MockB3Context()
-            await ctx.shutdown()
+            target = TestTarget()
+            await target.run()
         
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(test_sequence())
             
-            # Verify order
-            self.assertEqual(call_order, ["flush", "super_shutdown"])
+            # Verify tracking works
+            self.assertEqual(call_order, ["step_one", "step_two"])
         finally:
             loop.close()
     
-    def test_flush_handles_pending_manager(self):
-        """Test that flush handles PendingChecksManager."""
+    def test_pending_checks_manager_retry(self):
+        """Test that PendingChecksManager.retry_save() works."""
         from budokai3_pending_checks import PendingChecksManager
         
         with tempfile.TemporaryDirectory() as tmp:
@@ -479,21 +483,10 @@ class B3ContextShutdownTests(unittest.TestCase):
             # Simulate save failure by setting the pending flag
             mgr._save_pending_on_error = {"Test Check"}
             
-            # Create mock context
-            class MockContext:
-                def __init__(self):
-                    self._pending_checks_mgr = mgr
-                    self._quarantine_mgr = None
-                
-                def _flush_pending_on_shutdown(self):
-                    if self._pending_checks_mgr is not None:
-                        if self._pending_checks_mgr._save_pending_on_error:
-                            self._pending_checks_mgr.retry_save()
+            # Call retry_save (this is real PendingChecksManager code)
+            mgr.retry_save()
             
-            ctx = MockContext()
-            ctx._flush_pending_on_shutdown()
-            
-            # Verify retry was attempted - check is still there
+            # Verify retry was attempted
             self.assertIn("Test Check", mgr.pending)
 
 
