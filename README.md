@@ -101,3 +101,10 @@ The win condition follows `goal`:
 
 ## Troubleshooting
 - *Client can't find game* → check PCSX2 is running Budokai 3 (CRC `c97ef0a4` or `2a4b60eb`) with PINE enabled
+
+## Tests
+Offline checks of the seed tables run without PCSX2 or Archipelago:
+
+```
+python3 -m unittest discover -s tests -v
+```
