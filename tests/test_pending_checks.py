@@ -209,6 +209,190 @@ class PendingChecksIdentityIsolationTests(unittest.TestCase):
         self.assertIn("Unknown Identity Check", mgr_reload.pending)
 
 
+class PendingChecksQuarantineTests(unittest.TestCase):
+    """Tests for quarantine behavior when identity is unknown.
+
+    CRITICAL: Checks detected when seed/slot is unknown must NEVER be
+    automatically sent to any server. This prevents crediting checks
+    to the wrong player/seed/server.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_quarantine_never_auto_migrates(self) -> None:
+        """Quarantined checks are NEVER automatically sent."""
+        from budokai3_pending_checks import QuarantineManager, PendingChecksManager
+
+        quarantine_path = self.tmp_path / "quarantine.json"
+        qmgr = QuarantineManager(quarantine_path)
+
+        # Add checks to quarantine (identity unknown)
+        qmgr.add("Unknown Check A")
+        qmgr.add("Unknown Check B")
+
+        # Create a manager for a specific seed/slot
+        seed_path = self.tmp_path / "seed1_slot1_pending.json"
+        mgr = PendingChecksManager(seed_path)
+
+        # Quarantined checks should NOT be in the seed/slot manager
+        self.assertNotIn("Unknown Check A", mgr.pending)
+        self.assertNotIn("Unknown Check B", mgr.pending)
+
+        # Quarantine should still have them
+        self.assertIn("Unknown Check A", qmgr.quarantined)
+        self.assertIn("Unknown Check B", qmgr.quarantined)
+
+    def test_quarantine_survives_restart(self) -> None:
+        """Quarantined checks persist across restarts."""
+        from budokai3_pending_checks import QuarantineManager
+
+        path = self.tmp_path / "quarantine.json"
+        qmgr1 = QuarantineManager(path)
+        qmgr1.add("Restart Test Check")
+
+        # Simulate restart
+        qmgr2 = QuarantineManager(path)
+        self.assertIn("Restart Test Check", qmgr2.quarantined)
+
+    def test_quarantine_then_connect_different_server(self) -> None:
+        """Quarantined checks are NOT sent to a different server."""
+        from budokai3_pending_checks import QuarantineManager, PendingChecksManager, make_pending_path
+
+        quarantine_path = self.tmp_path / "quarantine.json"
+        qmgr = QuarantineManager(quarantine_path)
+
+        # Add check while identity unknown
+        qmgr.add("Check From Server A")
+
+        # Connect to SERVER B (different seed/slot)
+        path_b = make_pending_path(self.tmp_path, "seed_B", 2)
+        mgr_b = PendingChecksManager(path_b)
+
+        # Check must NOT appear in server B's queue
+        self.assertNotIn("Check From Server A", mgr_b.pending)
+
+        # Check must still be quarantined
+        self.assertIn("Check From Server A", qmgr.quarantined)
+
+    def test_quarantine_same_seed_slot_different_server(self) -> None:
+        """Same seed/slot on different server - quarantine protects."""
+        from budokai3_pending_checks import QuarantineManager, PendingChecksManager, make_pending_path
+
+        quarantine_path = self.tmp_path / "quarantine.json"
+        qmgr = QuarantineManager(quarantine_path)
+
+        # Detect check while offline (server A)
+        qmgr.add("Fight Win")
+
+        # Later connect to server B with same seed/slot numbers
+        # (different server = different game, checks don't apply)
+        path = make_pending_path(self.tmp_path, "same_seed", 1)
+        mgr = PendingChecksManager(path)
+
+        # Quarantined checks are NOT auto-migrated even if seed/slot match
+        self.assertNotIn("Fight Win", mgr.pending)
+        self.assertIn("Fight Win", qmgr.quarantined)
+
+    def test_quarantine_manual_transfer(self) -> None:
+        """Manual transfer moves checks from quarantine to manager."""
+        from budokai3_pending_checks import QuarantineManager, PendingChecksManager
+
+        quarantine_path = self.tmp_path / "quarantine.json"
+        manager_path = self.tmp_path / "pending.json"
+
+        qmgr = QuarantineManager(quarantine_path)
+        qmgr.add("Manual Check")
+
+        mgr = PendingChecksManager(manager_path)
+
+        # Manual transfer (requires explicit user action)
+        transferred = qmgr.transfer_to(mgr)
+        self.assertEqual(transferred, 1)
+
+        # Check is now in manager, not quarantine
+        self.assertIn("Manual Check", mgr.pending)
+        self.assertNotIn("Manual Check", qmgr.quarantined)
+
+    def test_quarantine_clear_all(self) -> None:
+        """Clear all quarantined checks (discard)."""
+        from budokai3_pending_checks import QuarantineManager
+
+        path = self.tmp_path / "quarantine.json"
+        qmgr = QuarantineManager(path)
+        qmgr.add("Check 1")
+        qmgr.add("Check 2")
+
+        qmgr.clear_all()
+
+        self.assertEqual(len(qmgr.quarantined), 0)
+
+        # Verify persisted
+        qmgr2 = QuarantineManager(path)
+        self.assertEqual(len(qmgr2.quarantined), 0)
+
+    def test_slot_change_isolation(self) -> None:
+        """Changing slots isolates checks properly."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path
+
+        path1 = make_pending_path(self.tmp_path, "seed_x", 1)
+        path2 = make_pending_path(self.tmp_path, "seed_x", 2)
+
+        mgr1 = PendingChecksManager(path1)
+        mgr1.add("Slot 1 Check")
+
+        mgr2 = PendingChecksManager(path2)
+
+        # Different slots = different queues
+        self.assertIn("Slot 1 Check", mgr1.pending)
+        self.assertNotIn("Slot 1 Check", mgr2.pending)
+
+    def test_seed_change_isolation(self) -> None:
+        """Changing seeds isolates checks properly."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path
+
+        path1 = make_pending_path(self.tmp_path, "seed_A", 1)
+        path2 = make_pending_path(self.tmp_path, "seed_B", 1)
+
+        mgr1 = PendingChecksManager(path1)
+        mgr1.add("Seed A Check")
+
+        mgr2 = PendingChecksManager(path2)
+
+        # Different seeds = different queues
+        self.assertIn("Seed A Check", mgr1.pending)
+        self.assertNotIn("Seed A Check", mgr2.pending)
+
+    def test_concurrent_append_and_existing_file(self) -> None:
+        """Concurrent operations don't corrupt the file."""
+        from budokai3_pending_checks import PendingChecksManager
+
+        path = self.tmp_path / "concurrent.json"
+
+        # Create with initial checks
+        mgr1 = PendingChecksManager(path)
+        mgr1.add("Check 1")
+        mgr1.add("Check 2")
+
+        # Simulate another process reading the same file
+        mgr2 = PendingChecksManager(path)
+        self.assertEqual(mgr2.pending, {"Check 1", "Check 2"})
+
+        # First manager adds more
+        mgr1.add("Check 3")
+
+        # Second manager sees its snapshot (not the new check)
+        self.assertNotIn("Check 3", mgr2.pending)
+
+        # Fresh load sees all
+        mgr3 = PendingChecksManager(path)
+        self.assertEqual(mgr3.pending, {"Check 1", "Check 2", "Check 3"})
+
+
 class PendingChecksDefectRegressionTests(unittest.TestCase):
     """Regression tests demonstrating the fix for T-001 defects.
 
@@ -281,29 +465,28 @@ class PendingChecksDefectRegressionTests(unittest.TestCase):
         loaded = load_pending_checks(path)
         self.assertEqual(loaded, {"check1", "check2"})
 
-    def test_defect_checks_lost_when_path_unknown_FIXED(self) -> None:
-        """T-001 Defect: Checks lost when seed/slot unknown (before connect).
+    def test_defect_checks_quarantined_when_identity_unknown_FIXED(self) -> None:
+        """T-001 Defect: Checks lost or mis-attributed when identity unknown.
 
-        BEFORE FIX: _pending_checks_path was None until _on_connected,
-        so _save_pending_checks did nothing, losing checks.
+        BEFORE FIX (cycle 1): Auto-migrated to first connected server,
+        risking credit to wrong player/seed/server.
 
-        AFTER FIX: Checks go to fallback path, then migrate on connect.
+        AFTER FIX: Checks go to quarantine and are NEVER auto-sent.
         """
-        from budokai3_pending_checks import PendingChecksManager
+        from budokai3_pending_checks import QuarantineManager, PendingChecksManager
 
-        # Fallback path (used before we know seed/slot)
-        fallback_path = self.tmp_path / "unknown.json"
-        mgr = PendingChecksManager(fallback_path)
+        quarantine_path = self.tmp_path / "quarantine.json"
+        qmgr = QuarantineManager(quarantine_path)
 
-        # Add check while "offline" (seed/slot unknown)
-        mgr.add("Offline Check")
+        # Detect check while identity unknown
+        qmgr.add("Unknown Identity Check")
 
-        # Check is persisted immediately
-        self.assertIn("Offline Check", mgr.pending)
+        # Verify it's quarantined, not in any seed/slot manager
+        self.assertIn("Unknown Identity Check", qmgr.quarantined)
 
-        # Reload from disk - check survives
-        mgr_reloaded = PendingChecksManager(fallback_path)
-        self.assertIn("Offline Check", mgr_reloaded.pending)
+        # Connect to any server - check is NOT auto-migrated
+        mgr = PendingChecksManager(self.tmp_path / "any_server.json")
+        self.assertNotIn("Unknown Identity Check", mgr.pending)
 
 
 class PendingChecksReconnectTests(unittest.TestCase):

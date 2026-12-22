@@ -4,24 +4,34 @@ This module handles persisting location checks detected while offline or
 before server confirmation. It addresses the following requirements:
 
 1. Atomic writes: File updates use write-to-temp-then-rename to prevent
-   corruption on crash/power loss.
+   corruption on crash/power loss. Uses fsync for durability guarantee.
 
 2. Server confirmation: Checks are only removed from the pending queue
-   after the server confirms receipt via RoomUpdate, not after send_msgs.
+   after the server confirms receipt via RoomUpdate or Connected, not
+   after send_msgs.
 
 3. Identity isolation: Each seed/slot pair has its own pending file,
    preventing checks from leaking to wrong player/seed/server.
 
-4. Error visibility: I/O errors are raised, not silently swallowed.
+4. Quarantine for unattributed checks: Checks detected when identity is
+   unknown (before server connection) go to quarantine and are NEVER
+   automatically migrated or sent. They require manual attribution.
+
+5. Error visibility: I/O errors are raised, not silently swallowed.
 
 Usage:
     from budokai3_pending_checks import PendingChecksManager, make_pending_path
 
+    # For known identity (connected to server):
     path = make_pending_path(base_dir, seed, slot)
     mgr = PendingChecksManager(path)
-    mgr.add("Location Name")  # Detected a check while offline
+    mgr.add("Location Name")  # Detected a check while connected
     mgr.mark_sent("Location Name")  # Called send_msgs
-    mgr.confirm_from_server({"Location Name"})  # Got RoomUpdate confirmation
+    mgr.confirm_from_server({"Location Name"})  # Got server confirmation
+
+    # For unknown identity (quarantine):
+    quarantine = QuarantineManager(quarantine_path)
+    quarantine.add("Location Name")  # Will NOT be sent automatically
 """
 
 from __future__ import annotations
@@ -216,3 +226,93 @@ class PendingChecksManager:
             logger.error(f"[B3] Failed to save pending checks: {e}")
             if self.raise_on_save_error:
                 raise
+
+
+class QuarantineManager:
+    """Manages checks detected when identity (seed/slot) is unknown.
+
+    CRITICAL SAFETY: Checks in quarantine are NEVER automatically sent to
+    any server. They stay in quarantine until manually resolved. This
+    prevents crediting checks to the wrong player/seed/server.
+
+    When a check is detected before server connection (seed/slot unknown),
+    it goes to quarantine. The client logs a warning so the user knows
+    checks are waiting. Manual resolution options:
+    - If the user knows the checks belong to the current session, they can
+      trigger manual attribution (not implemented in this module).
+    - If the checks are stale/wrong, they can be cleared.
+    """
+
+    def __init__(self, path: Path | str, raise_on_save_error: bool = False) -> None:
+        self.path = Path(path)
+        self.raise_on_save_error = raise_on_save_error
+        self.quarantined: set[str] = load_pending_checks(self.path)
+        if self.quarantined:
+            logger.warning(
+                f"[B3] QUARANTINE: {len(self.quarantined)} checks detected with "
+                f"unknown identity. These will NOT be sent automatically. "
+                f"File: {self.path}"
+            )
+
+    def add(self, location_name: str) -> None:
+        """Add a check to quarantine (identity unknown).
+
+        Logs a warning since these checks won't be sent automatically.
+        """
+        if location_name in self.quarantined:
+            return
+        self.quarantined.add(location_name)
+        logger.warning(
+            f"[B3] QUARANTINE: Check '{location_name}' detected with unknown "
+            f"identity. It will NOT be sent until identity is confirmed."
+        )
+        self._save()
+
+    def get_quarantined(self) -> set[str]:
+        """Get all quarantined checks."""
+        return set(self.quarantined)
+
+    def clear_all(self) -> None:
+        """Clear all quarantined checks (manual resolution: discard)."""
+        if not self.quarantined:
+            return
+        count = len(self.quarantined)
+        self.quarantined.clear()
+        self._save()
+        logger.info(f"[B3] QUARANTINE: Cleared {count} checks (discarded).")
+
+    def transfer_to(self, manager: PendingChecksManager) -> int:
+        """Transfer quarantined checks to a known-identity manager.
+
+        Only call this when user explicitly confirms the checks belong to
+        the manager's seed/slot. Returns the number of checks transferred.
+        """
+        if not self.quarantined:
+            return 0
+        count = 0
+        for check in list(self.quarantined):
+            if check not in manager.pending:
+                manager.add(check)
+                count += 1
+        self.quarantined.clear()
+        self._save()
+        logger.info(
+            f"[B3] QUARANTINE: Transferred {count} checks to identity "
+            f"{manager.path.name} (manual attribution)."
+        )
+        return count
+
+    def _save(self) -> None:
+        """Persist quarantine to disk."""
+        try:
+            atomic_save_pending_checks(self.path, self.quarantined)
+        except OSError as e:
+            logger.error(f"[B3] Failed to save quarantine: {e}")
+            if self.raise_on_save_error:
+                raise
+
+
+def has_quarantined_checks(path: Path | str) -> bool:
+    """Check if there are any quarantined checks without loading the manager."""
+    checks = load_pending_checks(path)
+    return len(checks) > 0
