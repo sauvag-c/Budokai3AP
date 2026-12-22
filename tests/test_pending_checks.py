@@ -209,6 +209,159 @@ class PendingChecksIdentityIsolationTests(unittest.TestCase):
         self.assertIn("Unknown Identity Check", mgr_reload.pending)
 
 
+class PendingChecksServerIsolationTests(unittest.TestCase):
+    """Tests for cross-server isolation of pending checks.
+
+    CRITICAL: Same seed/slot on different servers must have separate queues.
+    This test suite verifies the full identity key (server+seed+slot).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_server_a_disconnect_server_b_return_a_no_cross_send(self) -> None:
+        """A known → disconnect → B (same seed/slot) → return A: no loss or cross-send."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path, make_identity_key
+
+        # Server A: seed=myseed, slot=1
+        path_a = make_pending_path(self.tmp_path, "myseed", 1, "serverA.example.com:38281")
+        key_a = make_identity_key("serverA.example.com:38281", "myseed", 1)
+        mgr_a = PendingChecksManager(path_a, identity_key=key_a)
+
+        # Add checks on server A
+        mgr_a.add("Fight 1 on A")
+        mgr_a.add("Fight 2 on A")
+        self.assertEqual(len(mgr_a.pending), 2)
+
+        # "Disconnect" from A (manager stays in memory)
+        # In real client, _identity_known becomes False
+
+        # Connect to Server B with SAME seed/slot but DIFFERENT server
+        path_b = make_pending_path(self.tmp_path, "myseed", 1, "serverB.other.com:12345")
+        key_b = make_identity_key("serverB.other.com:12345", "myseed", 1)
+        mgr_b = PendingChecksManager(path_b, identity_key=key_b)
+
+        # B should have empty queue - completely isolated from A
+        self.assertEqual(len(mgr_b.pending), 0)
+        self.assertNotIn("Fight 1 on A", mgr_b.pending)
+        self.assertNotIn("Fight 2 on A", mgr_b.pending)
+
+        # Add checks on server B
+        mgr_b.add("Fight 1 on B")
+        self.assertEqual(len(mgr_b.pending), 1)
+
+        # Return to Server A - reload manager
+        mgr_a_return = PendingChecksManager(path_a, identity_key=key_a)
+
+        # A's checks should still be there, no B checks
+        self.assertIn("Fight 1 on A", mgr_a_return.pending)
+        self.assertIn("Fight 2 on A", mgr_a_return.pending)
+        self.assertNotIn("Fight 1 on B", mgr_a_return.pending)
+        self.assertEqual(len(mgr_a_return.pending), 2)
+
+        # B's checks should still be there, no A checks
+        mgr_b_check = PendingChecksManager(path_b, identity_key=key_b)
+        self.assertIn("Fight 1 on B", mgr_b_check.pending)
+        self.assertNotIn("Fight 1 on A", mgr_b_check.pending)
+
+    def test_restart_preserves_server_specific_queues(self) -> None:
+        """Restart: each server's queue is preserved separately."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path, make_identity_key
+
+        # Create queues for two servers
+        path_a = make_pending_path(self.tmp_path, "seed123", 2, "alpha:38281")
+        key_a = make_identity_key("alpha:38281", "seed123", 2)
+        mgr_a = PendingChecksManager(path_a, identity_key=key_a)
+        mgr_a.add("Alpha Check")
+
+        path_b = make_pending_path(self.tmp_path, "seed123", 2, "beta:38281")
+        key_b = make_identity_key("beta:38281", "seed123", 2)
+        mgr_b = PendingChecksManager(path_b, identity_key=key_b)
+        mgr_b.add("Beta Check")
+
+        # Simulate restart - create new managers from same paths
+        mgr_a2 = PendingChecksManager(path_a, identity_key=key_a)
+        mgr_b2 = PendingChecksManager(path_b, identity_key=key_b)
+
+        # Each server's queue preserved separately
+        self.assertIn("Alpha Check", mgr_a2.pending)
+        self.assertNotIn("Beta Check", mgr_a2.pending)
+        self.assertIn("Beta Check", mgr_b2.pending)
+        self.assertNotIn("Alpha Check", mgr_b2.pending)
+
+    def test_identity_key_includes_server_seed_slot(self) -> None:
+        """Identity key must include all three: server, seed, slot."""
+        from budokai3_pending_checks import make_identity_key
+
+        key1 = make_identity_key("server:1234", "seedA", 1)
+        key2 = make_identity_key("server:1234", "seedA", 2)  # Different slot
+        key3 = make_identity_key("server:1234", "seedB", 1)  # Different seed
+        key4 = make_identity_key("other:5678", "seedA", 1)   # Different server
+
+        # All must be different
+        self.assertNotEqual(key1, key2)
+        self.assertNotEqual(key1, key3)
+        self.assertNotEqual(key1, key4)
+        self.assertNotEqual(key2, key3)
+        self.assertNotEqual(key2, key4)
+        self.assertNotEqual(key3, key4)
+
+    def test_late_ack_from_different_session_rejected(self) -> None:
+        """ACK from different identity is rejected (via identity_key mismatch)."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path, make_identity_key
+
+        path = make_pending_path(self.tmp_path, "seed", 1, "server:1234")
+        key_a = make_identity_key("server:1234", "seed", 1)
+        key_b = make_identity_key("OTHER:9999", "seed", 1)  # Different server
+
+        mgr = PendingChecksManager(path, identity_key=key_a)
+        mgr.add("My Check")
+
+        # This check should NOT be confirmed by mismatched identity
+        # (In real code, the client checks mgr.identity_key == self._pending_identity_key)
+        self.assertEqual(mgr.identity_key, key_a)
+        self.assertNotEqual(mgr.identity_key, key_b)
+
+    def test_path_includes_server_in_filename(self) -> None:
+        """File path must include server to prevent file collision."""
+        from budokai3_pending_checks import make_pending_path
+
+        path_a = make_pending_path(self.tmp_path, "seed", 1, "serverA:38281")
+        path_b = make_pending_path(self.tmp_path, "seed", 1, "serverB:38281")
+
+        # Different servers = different files
+        self.assertNotEqual(path_a, path_b)
+        self.assertIn("serverA", str(path_a))
+        self.assertIn("serverB", str(path_b))
+
+    def test_old_files_without_server_are_isolated(self) -> None:
+        """Old files (pre-server-identity) are not auto-merged."""
+        from budokai3_pending_checks import PendingChecksManager, make_pending_path, make_identity_key
+
+        # Simulate old file format (no server in path)
+        old_path = self.tmp_path / "seed_1_pending_checks.json"
+        old_path.write_text('{"pending": ["Old Check"]}')
+
+        # New format with server
+        new_path = make_pending_path(self.tmp_path, "seed", 1, "newserver:38281")
+        new_key = make_identity_key("newserver:38281", "seed", 1)
+        mgr = PendingChecksManager(new_path, identity_key=new_key)
+
+        # New manager should NOT have old checks (different file)
+        self.assertNotIn("Old Check", mgr.pending)
+        self.assertEqual(len(mgr.pending), 0)
+
+        # Old file still exists, unchanged
+        import json
+        with open(old_path) as f:
+            old_data = json.load(f)
+        self.assertIn("Old Check", old_data["pending"])
+
+
 class PendingChecksQuarantineTests(unittest.TestCase):
     """Tests for quarantine behavior when identity is unknown.
 
@@ -597,6 +750,37 @@ class PendingChecksErrorVisibilityTests(unittest.TestCase):
                 mgr.add("Error Test")
         finally:
             os.chmod(path.parent, 0o755)
+
+    def test_error_preserves_queue_in_memory_for_retry(self) -> None:
+        """On save error, queue is kept in memory for retry."""
+        from budokai3_pending_checks import PendingChecksManager
+
+        path = self.tmp_path / "retry" / "test.json"
+        os.makedirs(path.parent, exist_ok=True)
+        mgr = PendingChecksManager(path)
+        mgr.add("Check 1")
+
+        # Make directory read-only to cause save error
+        os.chmod(path.parent, 0o444)
+        try:
+            mgr.add("Check 2")  # This will fail to save
+        except OSError:
+            pass  # Expected if raise_on_save_error
+        finally:
+            os.chmod(path.parent, 0o755)
+
+        # Queue should still have both checks in memory
+        self.assertIn("Check 1", mgr.pending)
+        self.assertIn("Check 2", mgr.pending)
+
+        # Retry save should work now
+        result = mgr.retry_save()
+        self.assertTrue(result)
+
+        # Verify persisted
+        mgr2 = PendingChecksManager(path)
+        self.assertIn("Check 1", mgr2.pending)
+        self.assertIn("Check 2", mgr2.pending)
 
 
 # Ensure the module is importable

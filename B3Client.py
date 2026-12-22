@@ -29,7 +29,8 @@ from .client_progress import (
     starting_character_name, zenie_delta, zenie_total_from_names,
 )
 from .budokai3_pending_checks import (
-    PendingChecksManager, QuarantineManager, make_pending_path, has_quarantined_checks
+    PendingChecksManager, QuarantineManager, make_pending_path, make_identity_key,
+    has_quarantined_checks
 )
 from .data.MapLocations import INTERACT_BY_EVENT
 from .data.Constants import (
@@ -192,6 +193,7 @@ class B3Context(CommonContext):
         self._quarantine_mgr: Optional[QuarantineManager] = None
         self._pending_checks_mgr: Optional[PendingChecksManager] = None
         self._pending_checks_path: Optional[str] = None
+        self._pending_identity_key: Optional[str] = None  # server+seed+slot
         self._identity_known: bool = False  # True after Connected with seed/slot
         # Disconnect clears items_received. Do not rebuild unlocks from that
         # empty list, or every DU except the starter is locked again.
@@ -331,11 +333,30 @@ class B3Context(CommonContext):
         if cmd == "Connected":
             self.slot_data = args.get("slot_data", {})
             logger.info(f"[B3] Slot data: {self.slot_data}")
-            # Mark identity as known and confirm any checks from Connected
+
+            # Compute new identity key BEFORE marking as known
+            sd = self.slot_data or {}
+            server_addr = str(self.server_address) if self.server_address else "local"
+            new_identity = make_identity_key(server_addr, sd.get('seed', 'seed'), self.slot)
+
+            # Check if identity changed (reconnect to different server/seed/slot)
+            if (self._pending_identity_key is not None
+                    and self._pending_identity_key != new_identity):
+                logger.warning(
+                    f"[B3] Identity changed: {self._pending_identity_key} -> {new_identity}. "
+                    f"Previous session's manager will be replaced."
+                )
+                # Clear old manager - it belongs to a different session
+                self._pending_checks_mgr = None
+                self._pending_checks_path = None
+
             self._identity_known = True
             asyncio.create_task(self._on_connected())
+
             # Confirm checks from Connected.checked_locations (not just RoomUpdate)
-            if self._pending_checks_mgr is not None:
+            # Only if manager exists AND identity matches
+            if (self._pending_checks_mgr is not None
+                    and self._pending_checks_mgr.identity_key == new_identity):
                 confirmed = {
                     name for name in self._pending_checks_mgr.pending
                     if self._location_already_checked(name)
@@ -361,8 +382,10 @@ class B3Context(CommonContext):
                 # Server confirmed these checks. Only NOW remove them from pending.
                 # This is the key fix: we keep checks in pending until the server
                 # explicitly confirms via RoomUpdate, not just after send_msgs.
+                # PROTECTION: Verify identity matches to reject late ACKs from
+                # a different session.
                 mgr = self._get_pending_mgr()
-                if mgr is not None:
+                if mgr is not None and mgr.identity_key == self._pending_identity_key:
                     confirmed = {
                         name for name in mgr.pending
                         if self._location_already_checked(name)
@@ -387,9 +410,12 @@ class B3Context(CommonContext):
         self.restocks_received = 0
         self.da_rank_ups = 0
         self.da_ticket = False
-        # Note: We do NOT reset _identity_known here. The seed/slot manager
-        # stays valid if we reconnect to the same server. A full client
-        # restart will reset everything properly.
+        # Mark identity as unknown on disconnect. The manager stays valid
+        # but we won't process ACKs until we reconnect and verify identity.
+        # This protects against late ACKs from a previous session polluting
+        # a new session on a different server.
+        self._identity_known = False
+        # Keep the manager and path - they'll be verified on next connect
 
     def on_deathlink(self, data: dict):
         """Incoming DeathLink: buffer a death to apply to the current/next DU
@@ -671,11 +697,13 @@ class B3Context(CommonContext):
         self._load_zenie_state()
         self._sync_zenie_to_game()
 
-        # Migrate pending checks from fallback to seed/slot specific path.
-        # Any checks detected before connecting go to the fallback; now we
-        # know the seed/slot, so we move them to the proper location.
-        self._pending_checks_path = Utils.user_path(
-            "b3_map_helper", f"{sd.get('seed', 'seed')}_{self.slot}_pending_checks.json")
+        # Initialize pending checks manager for this server+seed+slot.
+        # The path includes server address to prevent cross-server attribution.
+        server_addr = str(self.server_address) if self.server_address else "local"
+        seed = sd.get('seed', 'seed')
+        self._pending_identity_key = make_identity_key(server_addr, seed, self.slot)
+        self._pending_checks_path = str(make_pending_path(
+            Utils.user_path("b3_map_helper"), seed, self.slot, server_addr))
         self._migrate_pending_checks()
 
         # Experience items already given out in earlier sessions
@@ -1657,14 +1685,15 @@ class B3Context(CommonContext):
         return loc_id is not None and loc_id in self.checked_locations
 
     def _init_pending_checks_manager(self):
-        """Initialize the pending checks manager for the now-known seed/slot.
+        """Initialize the pending checks manager for the now-known server+seed+slot.
 
         Called on connect when we have confirmed identity. Creates the
-        seed/slot specific manager. DOES NOT auto-migrate from quarantine.
+        server+seed+slot specific manager. DOES NOT auto-migrate from quarantine.
 
-        CRITICAL SAFETY: Quarantined checks stay in quarantine. They were
-        detected when identity was unknown and MUST NOT be auto-attributed
-        to any server. The user is warned if quarantine has checks.
+        CRITICAL SAFETY:
+        1. Quarantined checks stay in quarantine - never auto-attributed
+        2. Each server+seed+slot has its own queue file
+        3. Identity key prevents cross-session ACK pollution
         """
         if not self._pending_checks_path:
             return
@@ -1672,10 +1701,18 @@ class B3Context(CommonContext):
         import os
         target_path = self._pending_checks_path
 
-        # Create the manager for this seed/slot
+        # Create the manager for this server+seed+slot
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
-        self._pending_checks_mgr = PendingChecksManager(target_path)
+        self._pending_checks_mgr = PendingChecksManager(
+            target_path,
+            identity_key=self._pending_identity_key or ""
+        )
         self._identity_known = True
+
+        logger.info(
+            f"[B3] Pending checks manager initialized for identity: "
+            f"{self._pending_identity_key}"
+        )
 
         # Warn about quarantined checks but DO NOT auto-migrate
         quarantine = self._get_quarantine_mgr()
@@ -1683,8 +1720,8 @@ class B3Context(CommonContext):
             logger.warning(
                 f"[B3] QUARANTINE WARNING: {len(quarantine.quarantined)} checks "
                 f"detected with unknown identity are NOT being sent. "
-                f"They require manual attribution to seed/slot "
-                f"'{self.slot_data.get('seed', '?')}_{self.slot}'. "
+                f"They require manual attribution to identity "
+                f"'{self._pending_identity_key}'. "
                 f"File: {self._quarantine_path}"
             )
 

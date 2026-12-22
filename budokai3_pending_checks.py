@@ -46,10 +46,26 @@ from typing import Any, Iterable
 logger = logging.getLogger("B3Client")
 
 
-def make_pending_path(base_dir: Path | str, seed: str, slot: int) -> Path:
-    """Build the pending checks file path for a specific seed/slot."""
+def make_pending_path(base_dir: Path | str, seed: str, slot: int, server: str = "") -> Path:
+    """Build the pending checks file path for a specific server+seed+slot.
+
+    The identity key includes server to prevent cross-server attribution:
+    - Different servers can have the same seed/slot
+    - Checks detected on server A must NOT be sent to server B
+    """
     base = Path(base_dir)
-    return base / f"{seed}_{slot}_pending_checks.json"
+    # Sanitize server for filesystem (replace : and / with _)
+    server_safe = server.replace(":", "_").replace("/", "_").replace("\\", "_") if server else "local"
+    return base / f"{server_safe}_{seed}_{slot}_pending_checks.json"
+
+
+def make_identity_key(server: str, seed: str, slot: int) -> str:
+    """Create a unique identity key for server+seed+slot.
+
+    Used to verify ACKs belong to the current session.
+    """
+    server_safe = server.replace(":", "_").replace("/", "_").replace("\\", "_") if server else "local"
+    return f"{server_safe}_{seed}_{slot}"
 
 
 def atomic_save_pending_checks(path: Path | str, pending: set[str]) -> None:
@@ -130,24 +146,32 @@ class PendingChecksManager:
 
     On client restart, all pending+sent checks are reloaded as pending
     (since we don't know which made it to the server).
+
+    IDENTITY PROTECTION: Each manager is bound to a specific server+seed+slot.
+    Late ACKs from a different session are rejected.
     """
 
     def __init__(
         self,
         path: Path | str,
+        identity_key: str = "",
         raise_on_save_error: bool = False
     ) -> None:
         """Initialize the manager.
 
         Args:
             path: File path for persistence
+            identity_key: Unique key for server+seed+slot (for ACK validation)
             raise_on_save_error: If True, save errors raise exceptions.
                 If False (default), errors are logged but don't interrupt.
         """
         self.path = Path(path)
+        self.identity_key = identity_key
         self.raise_on_save_error = raise_on_save_error
         self.pending: set[str] = load_pending_checks(self.path)
         self.sent_awaiting_confirmation: set[str] = set()
+        # On error, keep pending in memory for retry (not lost)
+        self._save_pending_on_error: set[str] = set()
 
     def add(self, location_name: str) -> None:
         """Add a check detected while offline.
@@ -219,13 +243,37 @@ class PendingChecksManager:
         self._save()
 
     def _save(self) -> None:
-        """Persist pending checks to disk."""
+        """Persist pending checks to disk.
+
+        On error, the queue is kept in memory for retry on next save.
+        This prevents data loss if the disk is temporarily unavailable.
+        """
         try:
             atomic_save_pending_checks(self.path, self.pending)
+            # Clear retry buffer on success
+            self._save_pending_on_error.clear()
         except OSError as e:
-            logger.error(f"[B3] Failed to save pending checks: {e}")
+            # Keep queue in memory for retry - DO NOT lose data
+            self._save_pending_on_error = set(self.pending)
+            logger.error(
+                f"[B3] Failed to save pending checks: {e}. "
+                f"Queue kept in memory ({len(self.pending)} checks) for retry."
+            )
             if self.raise_on_save_error:
                 raise
+
+    def retry_save(self) -> bool:
+        """Retry saving if previous save failed. Returns True on success."""
+        if not self._save_pending_on_error:
+            return True  # Nothing to retry
+        try:
+            atomic_save_pending_checks(self.path, self.pending)
+            self._save_pending_on_error.clear()
+            logger.info(f"[B3] Retry save successful ({len(self.pending)} checks).")
+            return True
+        except OSError as e:
+            logger.error(f"[B3] Retry save failed: {e}")
+            return False
 
 
 class QuarantineManager:
