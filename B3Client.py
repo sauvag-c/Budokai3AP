@@ -243,8 +243,18 @@ class B3Context(CommonContext):
         one final retry before the client exits, ensuring no checks are lost
         on normal shutdown even after transient save failures.
 
+        Handles both PendingChecksManager (seed/slot queue) and QuarantineManager
+        (unknown identity queue). Both now support retry_save() for transient errors.
+
         IDEMPOTENT: Safe to call multiple times; returns immediately if
         nothing needs flushing.
+
+        RACE CONDITION ANALYSIS:
+        The shutdown sequence is: exit_event.wait() → shutdown() → await pcsx2_sync_task.
+        The pcsx2_sync_task checks exit_event.is_set() at its loop top, so it stops
+        producing after exit_event is set. A tiny window exists where the task is
+        mid-loop during shutdown(), but T-001's immediate atomic writes mean any check
+        added in this window is ALREADY on disk (unless save failed, which is rare).
 
         LIMITATIONS (crash scenario):
         - On crash (SIGKILL, power loss), this method does not run.
@@ -278,15 +288,28 @@ class B3Context(CommonContext):
                     )
 
         # Flush quarantine manager (checks with unknown identity)
-        # QuarantineManager does not have retry_save, but uses same atomic write.
-        # If quarantine save fails, we can't do much - the checks are unattributed
-        # anyway and would require manual resolution. Just log if any exist.
-        if self._quarantine_mgr is not None and self._quarantine_mgr.quarantined:
-            logger.info(
-                f"[B3] Shutdown: {len(self._quarantine_mgr.quarantined)} checks remain "
-                f"in quarantine (unknown identity). They are persisted at: "
-                f"{self._quarantine_mgr.path}"
-            )
+        # Like PendingChecksManager, quarantine now has retry_save() for transient errors.
+        if self._quarantine_mgr is not None:
+            if self._quarantine_mgr._save_pending_on_error:
+                logger.info(
+                    f"[B3] Shutdown flush: retrying quarantine save for "
+                    f"{len(self._quarantine_mgr._save_pending_on_error)} checks..."
+                )
+                if self._quarantine_mgr.retry_save():
+                    logger.info("[B3] Shutdown flush: quarantine saved successfully.")
+                else:
+                    # Persistent error - already logged by retry_save()
+                    logger.error(
+                        f"[B3] SHUTDOWN FLUSH FAILED: {len(self._quarantine_mgr.quarantined)} "
+                        f"quarantined checks could not be saved. They will be lost on exit. "
+                        f"Check disk space and permissions for: {self._quarantine_mgr.path}"
+                    )
+            elif self._quarantine_mgr.quarantined:
+                # No pending retry, just log that quarantine has checks
+                logger.info(
+                    f"[B3] Shutdown: {len(self._quarantine_mgr.quarantined)} checks remain "
+                    f"in quarantine (unknown identity). File: {self._quarantine_mgr.path}"
+                )
 
     async def shutdown(self) -> None:
         """Shutdown the client, flushing pending checks first (T-002).
