@@ -144,6 +144,14 @@ Those tests call the real shutdown path, the real PINE interface, and
 for the duration of one subprocess, checks that the shutdown-order test
 fails, then restores the file.
 
+## T-004 real-client regressions
+
+`tests/test_real_client_regressions.py` reuses the same real-client harness.
+It covers PINE/AP reconnect, offline and quarantined checks, ACK identity,
+shutdown with a blocked producer, shop purchase, DeathLink, and GH/BL CRC
+address selection. Shutdown waits until `pcsx2_sync_task` has actually
+finished before the final flush.
+
 ## Running Tests
 
 ```bash
@@ -157,5 +165,6 @@ python3 -m unittest tests.test_pending_checks tests.test_historical_ids \
 
 # Real client paths (pinned Archipelago 0.6.8)
 ARCHIPELAGO_ROOT=/path/to/Archipelago-0.6.8 \
-  python3 -m unittest tests.test_real_context_harness -v
+  python3 -m unittest tests.test_real_context_harness \
+  tests.test_real_client_regressions -v
 ```

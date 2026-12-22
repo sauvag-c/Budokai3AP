@@ -49,10 +49,12 @@ SKIP_REASON = (
 CLIENT_SOURCE = WORLD_ROOT / "B3Client.py"
 FLUSH_LINE = "        self._flush_pending_on_shutdown()\n"
 SHUTDOWN_PAIR = (
+    "        await self._await_producer_stop()\n"
     "        self._flush_pending_on_shutdown()\n"
     "        await super().shutdown()\n"
 )
 SWAPPED_PAIR = (
+    "        await self._await_producer_stop()\n"
     "        await super().shutdown()\n"
     "        self._flush_pending_on_shutdown()\n"
 )
@@ -86,7 +88,7 @@ class RealHarnessTestCase(unittest.IsolatedAsyncioTestCase):
 
 class RealB3ContextShutdownTests(RealHarnessTestCase):
     async def test_real_shutdown_stops_producer_then_flushes_then_calls_parent(self):
-        """Real order: exit_event stops the producer, shutdown flushes, parent runs."""
+        """Real order: producer actually stops, shutdown flushes, parent runs."""
         from tests import client_harness as harness
 
         order: list[str] = []
@@ -99,6 +101,8 @@ class RealB3ContextShutdownTests(RealHarnessTestCase):
         original_parent = harness.CommonContext.shutdown
 
         def tracked_flush():
+            if producer.done():
+                order.append("producer_stopped")
             order.append("flush")
             if self.ctx.exit_event.is_set():
                 order.append("producer_stop_signaled")
@@ -135,7 +139,7 @@ class RealB3ContextShutdownTests(RealHarnessTestCase):
         self.assertTrue(producer.done())
         self.assertEqual(
             order,
-            ["exit_event_set", "flush", "producer_stop_signaled", "parent_shutdown"],
+            ["exit_event_set", "producer_stopped", "flush", "producer_stop_signaled", "parent_shutdown"],
         )
         # Parent CommonContext.shutdown cancels the keep-alive task.
         self.assertTrue(self.ctx.keep_alive_task.cancelled() or self.ctx.keep_alive_task.done())
@@ -355,7 +359,10 @@ class ProductionMutationProofTests(unittest.TestCase):
             baseline.returncode, 0,
             f"baseline order test failed\n{baseline.stdout}\n{baseline.stderr}",
         )
-        self._mutate_and_expect_failure("        await super().shutdown()\n")
+        self._mutate_and_expect_failure(
+            "        await self._await_producer_stop()\n"
+            "        await super().shutdown()\n"
+        )
 
     def test_moving_real_flush_after_parent_fails_order_test(self):
         self._mutate_and_expect_failure(SWAPPED_PAIR)
