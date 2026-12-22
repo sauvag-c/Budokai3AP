@@ -119,8 +119,11 @@ class B3World(World):
             total = int(self.options.dark_star_balls_total.value)
             required = int(self.options.dark_star_balls_required.value)
             total = max(total, required)  # never fewer than required
+            self.dark_star_balls_placed = total
             for _ in range(total):
                 pool.append(create_item(self, DARK_STAR_BALL_ITEM))
+        else:
+            self.dark_star_balls_placed = 0
 
         # Pad any remaining locations with generic filler (Zenie / traps),
         # NOT by repeating skills.
@@ -234,7 +237,7 @@ class B3World(World):
         return {
             "goal":               self.options.goal.value,
             "dark_star_balls_required": self.options.dark_star_balls_required.value,
-            "dark_star_balls_total":    self.options.dark_star_balls_total.value,
+            "dark_star_balls_total":    getattr(self, "dark_star_balls_placed", 0),
             "randomize_fights":   self.options.randomize_fights.value,
             "randomize_player1":  self.options.randomize_player1.value,
             "randomize_player2":  self.options.randomize_player2.value,
