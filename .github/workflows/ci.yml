@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Archipelago ModuleUpdate.py (main, checked 2026-12-22): Linux supports
+        # 3.12.0 through 3.13.x. Official Windows/macOS builds require 3.12.10+.
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Syntax check
+        run: python -m compileall -q -x '(^|/)\.git(/|$)' .
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
