@@ -103,8 +103,23 @@ The win condition follows `goal`:
 - *Client can't find game* → check PCSX2 is running Budokai 3 (CRC `c97ef0a4` or `2a4b60eb`) with PINE enabled
 
 ## Tests
-Offline checks of the seed tables run without PCSX2 or Archipelago:
+Offline checks of the seed tables run without PCSX2 or Archipelago. They cover
+id uniqueness, fight and Interactsanity table agreement, `slot_data` keys the
+client reads, and the v0.4.3 item and location ids and names.
+
+Syntax-check every Python module:
+
+```
+python3 -m compileall -x '(^|/)\.git(/|$)' .
+```
+
+Run the tests:
 
 ```
 python3 -m unittest discover -s tests -v
 ```
+
+GitHub Actions runs the same checks on pushes to `master` and on pull requests
+targeting `master`, using Python 3.12 and 3.13. Archipelago's `ModuleUpdate.py`
+currently accepts 3.12.0 through 3.13.x on Linux; official Windows and macOS
+builds require 3.12.10 or newer and older than 3.14.
