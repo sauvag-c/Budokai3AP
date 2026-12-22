@@ -425,6 +425,67 @@ class ArchipelagoIntegrationTests(unittest.TestCase):
             f"placed={placed_balls} required={slot_data['dark_star_balls_required']}",
         )
 
+    def test_dark_star_slot_data_regression_cases(self) -> None:
+        """Regression tests for Dark Star slot_data total across all edge cases."""
+        test_cases = [
+            ("dark_star_required_above_total", 7, 1, 7),  # total < required -> placed = required
+            ("dark_star_default", 7, 7, 7),               # total = required -> placed = total
+            ("dark_star_extra_total", 1, 7, 7),           # total > required -> placed = total
+            ("dark_star_min", 1, 1, 1),                   # min case: both = 1
+        ]
+        failures: list[str] = []
+        for config_name, expected_required, yaml_total, expected_placed in test_cases:
+            options = MATRIX_CONFIGS[config_name]
+            for seed in SEEDS:
+                try:
+                    multiworld, _output_dir = self._generate_config(config_name, options, seed)
+                    world = multiworld.worlds[1]
+                    placed_balls = sum(
+                        1
+                        for location in multiworld.get_filled_locations()
+                        if location.item
+                        and location.item.player == 1
+                        and location.item.name == "Dark Star Dragon Ball"
+                    )
+                    slot_data = world.fill_slot_data()
+                    if int(slot_data["dark_star_balls_total"]) != placed_balls:
+                        failures.append(
+                            f"{config_name} seed={seed}: slot_data total "
+                            f"({slot_data['dark_star_balls_total']}) != placed ({placed_balls})"
+                        )
+                    if placed_balls != expected_placed:
+                        failures.append(
+                            f"{config_name} seed={seed}: placed ({placed_balls}) != "
+                            f"expected ({expected_placed})"
+                        )
+                except Exception as exc:
+                    failures.append(dump_failure_context(config_name, seed, options, exc))
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_dark_star_slot_data_non_dark_star_goal(self) -> None:
+        """Non-Dark Star goals should report 0 balls in slot_data."""
+        options = MATRIX_CONFIGS["goal_du_completions"]
+        for seed in SEEDS:
+            multiworld, _output_dir = self._generate_config("goal_du_completions", options, seed)
+            world = multiworld.worlds[1]
+            placed_balls = sum(
+                1
+                for location in multiworld.get_filled_locations()
+                if location.item
+                and location.item.player == 1
+                and location.item.name == "Dark Star Dragon Ball"
+            )
+            slot_data = world.fill_slot_data()
+            self.assertEqual(
+                placed_balls, 0,
+                f"goal_du_completions seed={seed}: should place 0 Dark Star balls, got {placed_balls}",
+            )
+            self.assertEqual(
+                int(slot_data["dark_star_balls_total"]), 0,
+                f"goal_du_completions seed={seed}: slot_data total should be 0, "
+                f"got {slot_data['dark_star_balls_total']}",
+            )
+
     def test_two_budokai_players(self) -> None:
         failures: list[str] = []
         for seed in SEEDS:
