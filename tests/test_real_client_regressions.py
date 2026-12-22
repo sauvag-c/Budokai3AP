@@ -308,47 +308,87 @@ class OfflineCheckRegressionTests(RealClientRegressionCase):
 
         packet = connected_packet(seed="seed_ack", slot=1, missing_locations=[location_id(RADITZ)])
         await connect_ap(self.ctx, packet)
+        raditz_id = location_id(RADITZ)
+        sends_before = sent_location_checks(self.ctx).count(raditz_id)
         await self.ctx._send_check(RADITZ)
         self.assertIn(RADITZ, self.ctx._pending_checks_mgr.pending)
-        self.assertEqual(sent_location_checks(self.ctx).count(location_id(RADITZ)), 1)
+        self.assertEqual(sent_location_checks(self.ctx).count(raditz_id), sends_before + 1)
 
-        # Absent ACK: still pending, replay is idempotent and does not drop the check.
+        # Absent ACK: the check stays pending. A flush must actually resend it.
+        sends_before_flush = sent_location_checks(self.ctx).count(raditz_id)
         await self.ctx._flush_pending_checks()
+        sends_after_flush = sent_location_checks(self.ctx).count(raditz_id)
+        self.assertEqual(sends_after_flush, sends_before_flush + 1)
         self.assertIn(RADITZ, self.ctx._pending_checks_mgr.pending)
-        self.assertGreaterEqual(sent_location_checks(self.ctx).count(location_id(RADITZ)), 1)
 
-        # Wrong-context ACK while identity is unknown must not clear the queue.
+        # Stop the live transport before any later session can receive packets.
+        old_socket = self.ctx.server.socket
+        await old_socket.close()
+        self.assertTrue(old_socket.closed)
         self.ctx.reset_session_state()
-        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [location_id(RADITZ)]})
+        self.ctx.server = None
+        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [raditz_id]})
         self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(self.ctx._pending_checks_path))
 
-        # Delayed ACK after reconnecting the same identity confirms and clears.
+        # Reconnect: replay must emit a new LocationChecks on the new transport.
         self.ctx.server = harness.FakeEndpoint()
+        sends_before_reconnect = sent_location_checks(self.ctx).count(raditz_id)
+        self.assertEqual(sends_before_reconnect, 0)
         await connect_ap(self.ctx, packet)
-        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [location_id(RADITZ)]})
+        await self.ctx._flush_pending_checks()
+        sends_after_reconnect = sent_location_checks(self.ctx).count(raditz_id)
+        self.assertGreater(sends_after_reconnect, sends_before_reconnect)
+        self.assertIn(RADITZ, self.ctx._pending_checks_mgr.pending)
+
+        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [raditz_id]})
         for _ in range(10):
             await asyncio.sleep(0)
         self.assertNotIn(RADITZ, self.ctx._pending_checks_mgr.pending)
+
+        # After confirmation, another flush must not send the check again.
+        sends_after_ack = sent_location_checks(self.ctx).count(raditz_id)
+        await self.ctx._flush_pending_checks()
+        self.assertEqual(sent_location_checks(self.ctx).count(raditz_id), sends_after_ack)
 
     async def test_wrong_seed_ack_does_not_clear_other_identity_queue(self):
         from tests import client_harness as harness
 
-        packet_a = connected_packet(seed="seed_ack_a", slot=1, missing_locations=[location_id(RADITZ)])
+        raditz_id = location_id(RADITZ)
+        packet_a = connected_packet(seed="seed_ack_a", slot=1, missing_locations=[raditz_id])
         await connect_ap(self.ctx, packet_a)
         await self.ctx._send_check(RADITZ)
         path_a = Path(self.ctx._pending_checks_path)
+        self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(path_a))
 
+        # Old transport A must be stopped before session B starts.
+        transport_a = self.ctx.server
+        await transport_a.socket.close()
+        self.assertTrue(transport_a.socket.closed)
         self.ctx.reset_session_state()
+        self.ctx.server = None
+        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [raditz_id]})
+        self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(path_a))
+
         self.ctx.server = harness.FakeEndpoint()
-        packet_b = connected_packet(seed="seed_ack_b", slot=2, missing_locations=[location_id(RADITZ)])
+        self.assertIsNot(self.ctx.server, transport_a)
+        self.assertTrue(transport_a.socket.closed)
+        packet_b = connected_packet(seed="seed_ack_b", slot=2, missing_locations=[raditz_id])
         await connect_ap(self.ctx, packet_b)
-        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [location_id(RADITZ)]})
+        path_b = Path(self.ctx._pending_checks_path)
+        self.assertNotEqual(path_a, path_b)
+        await self.ctx._send_check(RADITZ)
+        self.assertIn(RADITZ, self.ctx._pending_checks_mgr.pending)
+        self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(path_b))
+        self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(path_a))
+        self.assertEqual(sent_location_checks(self.ctx).count(raditz_id), 1)
+
+        # A legitimate B ACK confirms B only. A's queue stays pending.
+        await deliver(self.ctx, {"cmd": "RoomUpdate", "checked_locations": [raditz_id]})
         for _ in range(10):
             await asyncio.sleep(0)
-
-        self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(path_a))
         self.assertNotIn(RADITZ, self.ctx._pending_checks_mgr.pending)
-        self.assertNotEqual(Path(self.ctx._pending_checks_path), path_a)
+        self.assertNotIn(RADITZ, harness.pending_checks.load_pending_checks(path_b))
+        self.assertIn(RADITZ, harness.pending_checks.load_pending_checks(path_a))
 
 
 class ShutdownProducerRegressionTests(RealClientRegressionCase):
